@@ -405,11 +405,22 @@ By default, Forge asks before writing files or running commands.
 
 Approval behavior currently comes from several places:
 
-- the TUI permission mode selector (`normal`, `auto_accept`, `plan`)
+- the permission mode, which the terminal client offers as **ask before each
+  tool**, **auto-accept edits**, **approve everything** and **planning,
+  read-only** — changeable mid-session from the menu, and kept for the session
+- `permission_mode` in config, which names the same thing as one of `default`,
+  `accept_edits`, `dont_ask`, `bypass_permissions` or `plan` — see
+  [CONFIGURATION.md](../CONFIGURATION.md#permission-modes)
 - per-session “approve always” memory for a tool after you choose that option
 - the startup-wide bypass flag `forge-agent --dangerously-allow-all` (typically used via the `forge` wrapper)
 
-Set `auto_approve_reads = true` in config to silently allow all file reads.
+File reads are approved automatically: `auto_approve_reads` defaults to `true`,
+because an agent that asks before every read cannot look at a codebase before
+proposing a change to it. Set it to `false` to be asked for those too.
+
+"auto-accept edits" approves edits and still stops before running a command.
+That distinction is load-bearing — the label once sat on the mode that
+approved commands as well, and said nothing about it.
 
 Approval is not sandboxing. It is the only built-in safety barrier. If you approve a shell command or enable auto-approval, that command runs as your user on the host machine.
 
@@ -425,6 +436,35 @@ Forge supports two context management modes:
 `/revert` is Git-backed. For local worktrees, Forge snapshots Git state at turn boundaries and can restore files plus conversation state to a selected user turn.
 
 For remote work over SSH, use non-interactive commands such as `ssh host 'cd /path/to/repo && command'`. Before modifying files in a remote directory, Forge instructs the agent to verify that Git is installed and that the directory is inside a Git worktree. If Git is missing, the agent must ask before installing it unless the session was started with `--dangerously-allow-all`.
+
+### Addressing one subagent
+
+A message sent while subagents are working goes to all of them, which is
+rarely what you meant when one of them is the one going wrong. Begin the
+message with `@name` to reach that one alone:
+
+```
+@explore stop reading tests, the loader is in src/boot.rs
+```
+
+The name is matched case-insensitively against both the subagent's id and the
+kind of agent it is, so `@explore` reaches the exploring subagent whether or
+not you know its id. The address is stripped before delivery, so what it reads
+is the instruction and not the routing. A name nobody answers to falls back to
+reaching everyone, rather than being silently dropped — a message that went
+nowhere is worse than one that went wide.
+
+### Background commands
+
+A command sent to the background keeps running after the turn that started it
+ends, including after a turn you cancelled. The set is reported whenever it
+changes, so the client can list what is still running, and any one of them can
+be stopped by id without asking the model to do it.
+
+That last part matters for the case the model will not help with: a cancelled
+turn whose build is still going. Previously the agent tracked these and
+offered the model a way to poll and kill them, while offering whoever was
+watching nothing at all.
 
 ### Custom agents
 

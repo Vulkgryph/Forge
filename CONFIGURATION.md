@@ -112,7 +112,42 @@ disabled_tools = []
 min_shell_timeout_secs      = 0
 forced_shell_background_secs = 0
 thinking_mode = false
+auto_approve_reads  = true     # reading a file does not ask
+auto_approve_writes = false    # writing one does
+offline_mode = false           # no network beyond the model call itself
 ```
+
+Every key here has a default, so a `[agent]` table naming only the one you
+care about is valid. That is deliberate: it was not always true, and a snippet
+setting just `disabled_tools` used to fail to parse.
+
+### Reading and writing
+
+`auto_approve_reads` is on. Reading a file changes nothing, and an agent that
+asks before every read cannot explore a codebase in any useful way — which is
+the one thing you want it to do before it proposes a change. Turn it off and
+every `read_file` waits for you.
+
+`auto_approve_writes` is off, and `permission_mode` is the better way to lift
+it: `accept_edits` lets edits through while commands still ask. Setting this
+key instead approves writes in *every* mode short of plan.
+
+### `offline_mode`
+
+```toml
+offline_mode = true
+```
+
+Turns off the network touchpoints that are not part of making a model call:
+the `web_search` and `web_fetch` tools, the weekly version self-check against
+GitHub, and the ChatGPT Codex model-catalog fetch unless Codex is the endpoint
+in use.
+
+What it does **not** turn off, because a model call cannot happen without it:
+refreshing the Codex OAuth token when Codex is the active endpoint. That
+reaches the provider, the same as the request it authenticates. A local
+endpoint or an API key makes no such call, so with either of those this leaves
+exactly one destination — the endpoint you configured.
 
 ### Permission modes
 
@@ -142,6 +177,10 @@ it is afterwards.
 the summary in. Raising it leaves less room and risks a compaction that cannot
 finish; lowering it compacts more often than it needs to.
 
+`compaction_threshold` is **ignored**. It was the trigger before the trigger
+became token-based, and it is still accepted so that config files naming it
+keep parsing. Setting it does nothing; `compact_at_percent` is the live knob.
+
 ### Shell timeouts
 
 `min_shell_timeout_secs` raises the floor on how long a command is given before
@@ -162,14 +201,40 @@ merely refused when called, so it does not keep trying.
 
 ```toml
 [agent.subagents]
-# how many may run at once, and how deep they may nest
+enabled           = true
+max_depth         = 4      # how deep delegation may nest
+max_concurrent    = 4      # how many may run at once
+max_delegate_secs = 1800   # ceiling on one delegate_task batch
+default_model     = ""     # unset = inherit the parent's model
 
 [agent.scratchpad]
-# where a subagent may write working files
+enabled             = true
+auto_approve_writes = true
+keep_days           = 7
 ```
 
 Nesting depth and concurrency bound how much a single request can turn into.
-Both are worth setting deliberately before running anything unattended.
+Both are worth setting deliberately before running anything unattended: four
+deep and four wide is, in the worst case, a lot of concurrent model calls from
+one instruction.
+
+`max_delegate_secs` is a wall-clock ceiling on a single batch. When it passes,
+unfinished subagents are abandoned and the parent is handed a timeout summary
+instead of waiting forever. `default_model` sends subagents to a named endpoint
+— a cheaper one for mechanical work, say — and unset means they use whatever
+the parent is using.
+
+A message sent while subagents are running reaches all of them unless it starts
+with `@name`, which addresses one. See [Addressing one
+subagent](forge-agent/README.md#addressing-one-subagent).
+
+The scratchpad is a working area that is not yours: `auto_approve_writes`
+applies only to writes *into* it, because a scratch area that asks permission
+for every throwaway file is not a scratch area. Copying a file out of it into a
+real directory is an ordinary write and is approved like one, and `shell_exec`
+is unaffected either way. `keep_days` is how long one survives untouched.
+Setting `enabled = false` leaves the agent behaving as it did before it had
+one.
 
 ## Web bot authentication
 
@@ -192,5 +257,11 @@ owner-only permissions. Optional; sites that do not check it do not care.
 
 The editor's `settings.toml` is appearance and layout: font size, theme, which
 panels are open. It is written by the editor and does not need hand editing.
+
+Two of its keys size text, and they are not the same reach. `font_size`
+("Editor Font Size") sizes the code in an open file and nothing else.
+`panel_text_scale` ("Agent & Explorer Text") is a multiplier on the agent
+transcript, its cards and the file tree. If changing the font size looked like
+it did nothing, the thing on screen was a panel, and this is the key for it.
 
 Uninstalling leaves both alone unless you pass `--purge`; see `uninstall.sh`.

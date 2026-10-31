@@ -1563,7 +1563,7 @@ mod failure_tests {
     }
 
     #[test]
-    #[ignore = "Requires scripts/ssh_fault_proxy.py and an isolated loopback sshd/account"]
+    #[ignore = "Requires the ssh-fault-proxy fixture and an isolated loopback sshd/account"]
     fn live_ssh_failure_roundtrip() {
         let home = PathBuf::from(std::env::var("FORGE_TEST_HOME").expect("isolated test home"));
         assert_eq!(std::env::home_dir().unwrap(), home, "Refusing to touch personal known_hosts");

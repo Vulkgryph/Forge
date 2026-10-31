@@ -176,6 +176,11 @@ jobs:
       - name: Documentation links resolve
         run: bash scripts/gates.sh doclinks
 
+      # python3 was a hard install-time dependency and the gates needed it to
+      # run. Neither is true now, and this is what keeps it that way.
+      - name: Nothing in the repository is Python
+        run: bash scripts/gates.sh nopython
+
       # NOTICE claimed to name every crate whose terms are not MIT or
       # Apache-2.0, and had missed every ISC one — including `ring`, a direct
       # dependency — plus every BSD-3-Clause one and MIT-0. It was written

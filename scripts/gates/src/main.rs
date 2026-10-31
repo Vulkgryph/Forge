@@ -17,6 +17,7 @@ mod changelogs;
 mod doclinks;
 mod identity;
 mod json;
+mod nopython;
 mod notice;
 mod pinned;
 mod util;
@@ -34,6 +35,7 @@ forge-gates <gate> [args]
   notice [path]                   NOTICE names every non-MIT/Apache licence
   advisories [--json|--offline|--self-test]
   doclinks                        every relative documentation link resolves
+  nopython                        nothing tracked is Python, nor calls one
 
 Exit status is 0 when the gate passes and 1 when it does not.
 ";
@@ -54,6 +56,7 @@ fn main() {
         "notice" => notice::run(&repo, &rest),
         "advisories" => advisories::run(&repo, &rest),
         "doclinks" => doclinks::run(&repo),
+        "nopython" => nopython::run(&repo),
         "--help" | "-h" | "help" => {
             print!("{USAGE}");
             0

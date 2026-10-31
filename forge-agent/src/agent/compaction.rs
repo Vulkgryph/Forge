@@ -2007,7 +2007,8 @@ mod schema_echo_tests {
     ///
     /// The schema in the summariser prompt is valid JSON, so echoing it back
     /// parses cleanly — well-formed and completely empty of the conversation.
-    /// Found by the retention harness in `scripts/compaction_retention.py`,
+    /// Found by the retention harness — now `compaction-quality retention` in
+    /// `scripts/fixtures` —
     /// not by any test, because nothing had ever looked at whether a summary
     /// was *about* anything.
     #[test]

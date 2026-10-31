@@ -26,14 +26,14 @@ use crate::util;
 /// Names that mean "a person's name goes here". A path under one of these is a
 /// documented placeholder, not someone's machine, and a check that shouted
 /// about them would be switched off inside a week.
-const PLACEHOLDERS: [&str; 29] = [
+const PLACEHOLDERS: [&str; 30] = [
     "someone", "me", "you", "user", "username", "<username>", "youruser", "your-user", "yourname",
     "sysadmin", "runner", "ci", "root", "test", "tester", "example", "home", "forge", "dev",
     "build", "builder", "admin",
     // Metasyntactic: `/Users/<name>`, `C:\Users\<account>`. These appear in the
     // documentation *of this check*, which is how the omission was found — it
     // flagged its own explanation.
-    "name", "login", "account", "whoami", "someuser", "person", "<name>",
+    "name", "login", "account", "whoami", "someuser", "person", "<name>", "who",
 ];
 
 const SKIP_DIRS: [&str; 4] = ["vendor", "target", ".git", "node_modules"];
@@ -496,10 +496,26 @@ mod tests {
         }
     }
 
+    /// A name that is nobody's but is not on the placeholder list, assembled
+    /// rather than written.
+    ///
+    /// It has to be absent from this file as a literal: the gate scans the
+    /// tracked tree, this file is in it, and a realistic name spelled out here
+    /// is a finding against itself. The Python self-test this replaces did the
+    /// same thing for the same reason — a check whose first failure is its own
+    /// test data is a check somebody switches off.
+    fn fake_user() -> String {
+        format!("{}{}", "jsm", "ith")
+    }
+
+    fn fake_home() -> String {
+        format!("/Users/{}", fake_user())
+    }
+
     #[test]
     fn a_home_path_with_a_real_name_is_a_finding() {
         let mut s = scanner_with(&[]);
-        s.inspect("f:1", "built from /Users/jsmith/code/forge");
+        s.inspect("f:1", &format!("built from {}/code/forge", fake_home()));
         assert_eq!(s.findings().len(), 1, "{:?}", s.findings());
     }
 
@@ -533,17 +549,17 @@ mod tests {
     #[test]
     fn a_windows_home_with_a_real_name_is_a_finding() {
         let mut s = scanner_with(&[]);
-        s.inspect("f:1", r"C:\Users\jsmith\forge");
+        s.inspect("f:1", &format!(r"C:\Users\{}\forge", fake_user()));
         assert_eq!(s.findings().len(), 1, "{:?}", s.findings());
         let mut s = scanner_with(&[]);
-        s.inspect("f:1", r"C:\\Users\\jsmith\\forge");
+        s.inspect("f:1", &format!(r"C:\\Users\\{}\\forge", fake_user()));
         assert_eq!(s.findings().len(), 1, "{:?}", s.findings());
     }
 
     #[test]
     fn a_literal_is_matched_case_insensitively() {
-        let mut s = scanner_with(&["jsmith"]);
-        s.inspect("f:1", "Thanks to JSmith for the report");
+        let mut s = scanner_with(&[&fake_user()]);
+        s.inspect("f:1", &format!("Thanks to {} for the report", fake_user().to_uppercase()));
         assert_eq!(s.findings().len(), 1);
     }
 
@@ -561,8 +577,8 @@ mod tests {
         assert!(names_a_placeholder("/Users/runner"));
         assert!(names_a_placeholder("runner"));
         assert!(names_a_placeholder("C:\\Users\\example"));
-        assert!(!names_a_placeholder("/Users/jsmith"));
-        assert!(!names_a_placeholder("jsmith"));
+        assert!(!names_a_placeholder(&fake_home()));
+        assert!(!names_a_placeholder(&fake_user()));
     }
 
     #[test]
@@ -576,8 +592,8 @@ mod tests {
     /// reporting path turns into a panic of its own.
     #[test]
     fn excerpts_stay_on_character_boundaries() {
-        let text = "ünïcödé /Users/jsmith/ünïcödé padding padding padding";
+        let text = format!("ünïcödé {}/ünïcödé padding padding padding", fake_home());
         let at = text.find("/Users").unwrap();
-        let _ = excerpt(text, at, "/Users/jsmith".len());
+        let _ = excerpt(&text, at, fake_home().len());
     }
 }

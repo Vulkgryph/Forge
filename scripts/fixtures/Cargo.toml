@@ -1,0 +1,19 @@
+[package]
+name = "forge-fixtures"
+version = "0.7.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Test fixtures that have to be separate processes. Run by hand; see FAILURE-TESTING.md."
+
+# No dependencies, like the gates crate beside it. A fixture that needed a
+# dependency tree to stand up would be a worse fixture.
+[dependencies]
+
+[[bin]]
+name = "ssh-fault-proxy"
+path = "src/ssh_fault_proxy.rs"
+
+[[bin]]
+name = "compaction-quality"
+path = "src/compaction_quality.rs"

@@ -56,6 +56,10 @@ echo "Dependencies"
 # to the script to skip it deliberately.
 check "no advisory affects the locked dependencies" \
     bash scripts/gates.sh advisories
+# python3 was once required to install Forge and to run these gates. It is not
+# any more, and this is what stops it coming back by habit.
+check "nothing in the repository is Python" \
+    bash scripts/gates.sh nopython
 
 echo
 echo "Attribution"

@@ -131,11 +131,11 @@ done
 # are read back and packaging stops before anything is signed or published.
 #
 # The same check reads the source tree in CI and commit messages in the pre-push
-# hook, out of one list of names — scripts/check_private.py. One list on purpose:
+# hook, out of one list of names — the `identity` gate. One list on purpose:
 # each leak this was written for slipped past a check covering a different
 # surface, and a second copy of the patterns here is how they drift apart again.
 echo "==> Checking no binary names the build machine"
-CHECKER="../scripts/check_private.py"
+CHECKER="../scripts/gates.sh"
 if [ ! -f "$CHECKER" ]; then
     # Not a soft skip. A missing check that warns and carries on is
     # indistinguishable from a passing one by the time anyone reads the log, and
@@ -154,7 +154,7 @@ for target in $REMOTE_TARGETS; do
             && ARTIFACTS+=("$CARGO_TARGET_DIR/$target/release/$crate")
     done
 done
-if ! /usr/bin/python3 "$CHECKER" --artifacts "${ARTIFACTS[@]}"; then
+if ! bash "$CHECKER" identity --artifacts "${ARTIFACTS[@]}"; then
     echo
     echo "!!! the binaries above would publish the machine that built them."
     echo "    Nothing has been signed. Panic locations are string literals that"

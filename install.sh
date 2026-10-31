@@ -134,6 +134,7 @@ desktop_value() {
 # characters the spec requires quoting for, inside double quotes so a path
 # with spaces survives being split into argv.
 desktop_exec() {
+    # shellcheck disable=SC2016  # literal $ and ` are what is being escaped
     escaped="$(desktop_value "$1" | sed -e 's/%/%%/g' -e 's/"/\\"/g' -e 's/`/\\`/g' -e 's/\$/\\$/g')"
     printf '"%s"' "$escaped"
 }
@@ -161,6 +162,7 @@ printf '%s\n' "$startup_files" | while IFS= read -r startup; do
     fi
     {
         printf '\n# Forge installer: available in new shells.\n'
+        # shellcheck disable=SC2016  # written into the file for the *shell* to expand
         printf 'case ":$PATH:" in\n'
         printf '    *:%s:*) ;;\n' "$quoted_bin_dir"
         printf '    *) %s ;;\n' "$path_line"
@@ -168,15 +170,17 @@ printf '%s\n' "$startup_files" | while IFS= read -r startup; do
     } >> "$startup"
 done
 
-names="forge-agent"
+# `names` is already the array of installed binaries, above; this is a
+# separate list of the launchers to write, so it gets its own identifier.
+launchers="forge-agent"
 case "$component" in
-    both|terminal) names="$names forge" ;;
+    both|terminal) launchers="$launchers forge" ;;
 esac
 case "$component" in
-    both|ide) names="$names forge-ide" ;;
+    both|ide) launchers="$launchers forge-ide" ;;
 esac
 
-for name in $names; do
+for name in $launchers; do
     binary="$prefix/share/forge/bin/$name"
     launcher="$bin_dir/$name"
     # Written beside the target and moved over it, so an old symlink is

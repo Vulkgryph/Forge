@@ -44,17 +44,25 @@ for name in forge forge-agent forge-ide; do
     [[ "$("$prefix/bin/$name" --version)" == fixture---version ]]
 done
 desktop-file-validate "$XDG_DATA_HOME/applications/forge.desktop" "$XDG_DATA_HOME/applications/forge-ide.desktop"
-python3 - "$prefix" "$XDG_DATA_HOME" <<'PY'
-import configparser, pathlib, shlex, sys
-prefix, data = map(pathlib.Path, sys.argv[1:])
-for name in ('forge', 'forge-ide'):
-    entry = configparser.ConfigParser(interpolation=None)
-    entry.read(data / 'applications' / (name + '.desktop'))
-    props = entry['Desktop Entry']
-    assert shlex.split(props['Exec']) == [str(prefix/'bin'/name)]
-    assert pathlib.Path(props['Icon']).is_file()
-    assert props['Terminal'] == ('false' if name == 'forge-ide' else 'true')
-PY
+# The three things the entry has to get right, read back out of the file:
+# Exec must parse to exactly the launcher path (which is why it is quoted —
+# the prefix has a space in it), Icon must point at a file that is there, and
+# Terminal must match the component.
+for name in forge forge-ide; do
+    entry="$XDG_DATA_HOME/applications/$name.desktop"
+    field() { sed -n "s/^$1=//p" "$entry" | head -1; }
+
+    # `eval set --` applies shell word-splitting to the quoted Exec value, the
+    # same job shlex.split did, so a quoted path with a space stays one word.
+    eval "set -- $(field Exec)"
+    [[ $# -eq 1 ]] || { echo "Exec is $# words, expected 1: $(field Exec)"; exit 1; }
+    [[ "$1" == "$prefix/bin/$name" ]] || { echo "Exec is $1, expected $prefix/bin/$name"; exit 1; }
+
+    [[ -f "$(field Icon)" ]] || { echo "Icon $(field Icon) is not a file"; exit 1; }
+
+    if [[ "$name" == forge-ide ]]; then want=false; else want=true; fi
+    [[ "$(field Terminal)" == "$want" ]] || { echo "Terminal is $(field Terminal), expected $want"; exit 1; }
+done
 # A failed build must leave the installed application untouched.
 before="$(sha256sum "$prefix/share/forge/bin/forge-ide")"
 if FAKE_BUILD_FAIL=1 bash "$test_root/source/install.sh" --skip-prerequisites --prefix "$prefix" > "$test_root/failure.log" 2>&1; then

@@ -1,0 +1,17 @@
+[package]
+name = "forge-gates"
+version = "0.7.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "The release gates a machine can check. Run by scripts/preflight.sh and CI."
+
+# No dependencies, deliberately. This runs in CI and in a pre-push hook, where
+# a build that pulls a tree of crates to check a tree of crates is its own
+# problem. Everything here is std plus the command-line tools a release already
+# needs: git, cargo and gh.
+[dependencies]
+
+[[bin]]
+name = "forge-gates"
+path = "src/main.rs"

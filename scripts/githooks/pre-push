@@ -18,7 +18,7 @@
 set -uo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
-checker="$repo/scripts/check_private.py"
+checker="$repo/scripts/gates.sh"
 [ -f "$checker" ] || exit 0   # not this repo's concern
 
 remote_sha_is_empty() { [ "$1" = "0000000000000000000000000000000000000000" ]; }
@@ -40,14 +40,14 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
         range="$remote_sha..$local_sha"
     fi
 
-    if ! /usr/bin/python3 "$checker" --messages "$range"; then
+    if ! bash "$checker" identity --messages "$range"; then
         status=1
     fi
 done
 
 # The working tree as it stands, with this machine's identity in play. CI runs
 # the same scan without it.
-if ! /usr/bin/python3 "$checker" --tracked; then
+if ! bash "$checker" identity --tracked; then
     status=1
 fi
 

@@ -67,17 +67,19 @@ done
 
 # The preflight must cover what the installer it hands off to refuses to run
 # without. It did not: `forge-agent/install.sh` exits when ripgrep is absent
-# and shells out to python3 to write the config, and the bootstrap checked
-# neither — so the advertised one-liner cloned the repo and then died inside
-# the installer on a fresh machine. Both scripts parse fine; the gap is
-# between them, which is why neither `bash -n` nor a path check finds it.
+# and the bootstrap did not check for it — so the advertised one-liner cloned
+# the repo and then died inside the installer on a fresh machine. Both scripts
+# parse fine; the gap is between them, which is why neither `bash -n` nor a
+# path check finds it.
+#
+# python3 was named here as well, because the installer shelled out to it to
+# write the config rather than probing for it. It no longer uses an
+# interpreter at all, so requiring one would now fail a machine that can
+# install Forge perfectly well.
 echo
 echo "bootstrap preflight covers the installer's hard requirements:"
 required="$(grep -oE 'command -v [a-z0-9_]+ +&>/dev/null \|\| MISSING' forge-agent/install.sh \
             | awk '{print $3}' | sort -u)"
-# python3 is invoked directly rather than probed, so it is named here.
-required="$required
-python3"
 checked="$(grep -oE 'command -v [a-z0-9_]+' bootstrap.sh | awk '{print $3}' | sort -u)"
 for tool in $required; do
     if echo "$checked" | grep -qx "$tool"; then

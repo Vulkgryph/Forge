@@ -161,7 +161,7 @@ Intel Macs are untested. See the [platform table](../README.md#platforms).
 **Linux preflight** — on a minimal Ubuntu/Debian image, install these before running `forge-agent/install.sh`:
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git curl build-essential ripgrep python3
+sudo apt-get update && sudo apt-get install -y git curl build-essential ripgrep
 ```
 
 The one-command bootstrap installs them for you on Debian/Ubuntu; this is for

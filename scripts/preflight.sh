@@ -38,9 +38,11 @@ check() {
 
 echo "Identity and privacy"
 check "no name or home directory in the tree" \
-    python3 scripts/check_private.py --tracked
-check "the privacy guard does not cry wolf" \
-    python3 scripts/test_check_private.py
+    bash scripts/gates.sh identity --tracked
+# The guard's own behaviour is covered by unit tests inside the gates crate
+# and run by `cargo test -p forge-gates`, which the Tests section below does.
+# It was a separate script because the guard was a script; the tests moved
+# with the code they test.
 
 echo
 echo "Dependencies"
@@ -53,33 +55,21 @@ echo "Dependencies"
 # passes because it never ran reads as a clean bill of health. Pass --offline
 # to the script to skip it deliberately.
 check "no advisory affects the locked dependencies" \
-    python3 scripts/check_advisories.py
+    bash scripts/gates.sh advisories
 
 echo
 echo "Attribution"
 check "NOTICE covers every licence shipped" \
-    python3 scripts/check_notice_licences.py
+    bash scripts/gates.sh notice
 
 echo
 echo "Documentation"
 # shellcheck disable=SC2016
 check "no version pinned as a literal" \
-    python3 scripts/check_pinned_versions.py
+    bash scripts/gates.sh pinned
 check "each crate has a dated section for its version" \
-    python3 scripts/check_changelog_heads.py
-check "documentation links resolve" python3 - <<'PY'
-import os, re, subprocess, sys
-files = [f for f in subprocess.run(["git","ls-files","*.md"],capture_output=True,text=True)
-         .stdout.split() if "/vendor/" not in f and not f.startswith("vendor/")]
-dead = []
-for f in files:
-    base = os.path.dirname(f)
-    for m in re.finditer(r'\]\((?!https?:|mailto:)([^)#]+)', open(f,encoding="utf-8").read()):
-        t = os.path.normpath(os.path.join(base, m.group(1).strip()))
-        if not os.path.exists(t): dead.append(f"{f} -> {m.group(1)}")
-for d in dead: print(d)
-sys.exit(1 if dead else 0)
-PY
+    bash scripts/gates.sh changelogs
+check "documentation links resolve" bash scripts/gates.sh doclinks
 
 echo
 echo "Installers"
@@ -132,6 +122,11 @@ if ! $quick; then
         env RUSTFLAGS=-D\ warnings cargo test -q -p forge-agent -p forge-agent-proto -p forge-search -p forge-tui-rs
     check "editor" \
         env RUSTFLAGS=-D\ warnings cargo test -q -p forge-ide -p forge-proto -p forge-server
+    # The gates themselves. They decide whether a release may ship, so their
+    # own behaviour is tested rather than assumed — including that the privacy
+    # guard still refuses what it is meant to and still ignores placeholders.
+    check "the release gates" \
+        env RUSTFLAGS=-D\ warnings cargo test -q -p forge-gates
 fi
 
 echo

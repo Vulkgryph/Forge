@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0          # check_private.py reads commit messages
+          fetch-depth: 0          # the identity gate reads commit messages
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Installer validation tools
@@ -54,7 +54,7 @@ jobs:
 
       - name: Shell and packaging checks
         run: |
-          shellcheck install.sh uninstall.sh scripts/preflight.sh \
+          shellcheck install.sh uninstall.sh scripts/preflight.sh scripts/gates.sh \
                      scripts/test_linux_installer.sh scripts/test_bootstrap_paths.sh
           bash scripts/test_linux_installer.sh
 
@@ -78,7 +78,7 @@ jobs:
       # The same script preflight runs, rather than a second expression of
       # the rule — a copy is a second thing to get wrong.
       - name: Each crate has a dated section for its version
-        run: python3 scripts/check_changelog_heads.py
+        run: bash scripts/gates.sh changelogs
 
       - name: The changelog has a section for this version
         run: |

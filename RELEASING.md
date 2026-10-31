@@ -10,7 +10,7 @@ here in full.
 Three identities have left this repository. Every one got past a check that was
 looking somewhere else — a check on prose missed a machine path in a test, and
 nothing had ever read a commit message or a built binary. Those holes are closed
-now and `check_private.py` covers the tracked tree, commit messages, and the
+now and the `identity` gate covers the tracked tree, commit messages, and the
 artifacts before they are signed.
 
 **None of that reads a release note.** The announcement, the release body, the
@@ -40,8 +40,8 @@ The advisory check needs network and an authenticated `gh`, because it asks the
 GitHub Advisory Database directly:
 
 ```sh
-python3 scripts/check_advisories.py          # the whole lockfile, not just direct deps
-python3 scripts/check_advisories.py --json   # the same, machine-readable
+bash scripts/gates.sh advisories          # the whole lockfile, not just direct deps
+bash scripts/gates.sh advisories --json   # the same, machine-readable
 ```
 
 It fails rather than skips when it cannot reach the database — a check that
@@ -205,7 +205,7 @@ bash forge-ide/scripts/package_macos.sh
 
 It builds outside `$HOME` so build scripts cannot bake a path naming the builder
 into the binary, remaps the paths that would otherwise carry one, and runs
-`check_private.py --artifacts` **before signing**, failing the build rather than
+`gates.sh identity --artifacts` **before signing**, failing the build rather than
 producing a signed leak. Sign with the Developer ID — an ad-hoc signature
 invalidates every macOS folder permission a user has granted.
 

@@ -32,7 +32,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils shellcheck
       - name: Shell and packaging checks
         run: |
-          shellcheck install.sh uninstall.sh scripts/test_linux_installer.sh scripts/test_bootstrap_paths.sh
+          shellcheck install.sh uninstall.sh scripts/gates.sh scripts/test_linux_installer.sh scripts/test_bootstrap_paths.sh
           bash scripts/test_linux_installer.sh
 
       # The privacy guard failed CI three times running, every time a false
@@ -43,7 +43,7 @@ jobs:
       # variable, so the test injects it. Here rather than in the macOS job
       # because the script is platform-independent and this job finishes first.
       - name: The privacy guard does not cry wolf
-        run: python3 scripts/test_check_private.py
+        run: cargo test -q -p forge-gates
 
   agent:
     name: agent, protocol and terminal UI
@@ -149,7 +149,7 @@ jobs:
       # /Users/someone and /home/sysadmin as placeholders, and a check that
       # shouted about those would be switched off inside a week. The reasoning
       # was right and was also the hole: a machine path reached a test from a
-      # pasted bug report, in a file the grep never looked at. check_private.py
+      # pasted bug report, in a file the grep never looked at. the identity gate
       # knows which names are placeholders, so it can afford to read everything.
       #
       # A runner has no developer identity to match against, so what works here
@@ -158,7 +158,7 @@ jobs:
       # The identity-specific half runs in the pre-push hook, where this machine
       # and .git/private-names are available.
       - name: Nobody's home directory or name in the tree
-        run: python3 scripts/check_private.py --tracked
+        run: bash scripts/gates.sh identity --tracked
 
       # Facts, not chores. A rule of the form "you touched this directory, now
       # edit its README" fires on typo fixes and refactors, and the way people
@@ -171,34 +171,17 @@ jobs:
       # a simplified rewrite of this in preflight flagged four doc comments
       # and test fixtures on a clean tree the first time it ran.
       - name: Documented versions are not pinned to a number that drifts
-        run: python3 scripts/check_pinned_versions.py
+        run: bash scripts/gates.sh pinned
 
       - name: Documentation links resolve
-        run: |
-          python3 - <<'EOF'
-          import os, re, subprocess, sys
-          # Vendored trees are somebody else's documentation and their dead
-          # links are not ours to fix.
-          files = [f for f in subprocess.run(["git","ls-files","*.md"],capture_output=True,text=True).stdout.split()
-                   if "/vendor/" not in f and not f.startswith("vendor/")]
-          dead = []
-          for f in files:
-              base = os.path.dirname(f)
-              for m in re.finditer(r'\]\((?!https?:|mailto:)([^)#]+)', open(f,encoding="utf-8").read()):
-                  target = os.path.normpath(os.path.join(base, m.group(1).strip()))
-                  if not os.path.exists(target):
-                      dead.append(f"{f} -> {m.group(1)}")
-          for d in dead:
-              print(f"::error::dead link: {d}")
-          sys.exit(1 if dead else 0)
-          EOF
+        run: bash scripts/gates.sh doclinks
 
       # NOTICE claimed to name every crate whose terms are not MIT or
       # Apache-2.0, and had missed every ISC one — including `ring`, a direct
       # dependency — plus every BSD-3-Clause one and MIT-0. It was written
       # once against the graph of the day; the graph kept moving.
       - name: NOTICE attributes every licence in the shipped graph
-        run: python3 scripts/check_notice_licences.py
+        run: bash scripts/gates.sh notice
 
       - name: Installer parses
         run: bash -n forge-agent/install.sh && bash -n forge-agent/update.sh && bash -n bootstrap.sh

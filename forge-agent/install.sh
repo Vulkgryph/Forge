@@ -254,92 +254,44 @@ if [[ ! -d "$CONFIG_DIR" && -d "$LEGACY_CONFIG_DIR" ]]; then
 fi
 
 if [[ -f "$CONFIG_FILE" ]]; then
-    # Config exists — update it in place to ensure all current fields are present.
-    # Preserves all user values (endpoints, models, agent settings) while adding
-    # any new fields introduced since the config was first written.
-    info "Updating existing config at $CONFIG_FILE..."
-    python3 - "$CONFIG_FILE" << 'PYEOF'
-import sys, re
+    # Left exactly as it is. Nothing is inserted into an existing config.
+    #
+    # This used to rewrite the file to add keys introduced since it was
+    # written: context_strategy, thinking_mode, disabled_tools,
+    # permission_mode, and max_output_tokens/request_timeout_secs on every
+    # endpoint. All six carry `#[serde(default)]`, so the agent has always
+    # read a config that omits them — the rewrite added nothing the agent
+    # needed, and kept a second copy of every default in a text-munging
+    # script, where it could drift from the real one. It had: it pinned
+    # thinking_mode = false while the agent's default is true, so an upgraded
+    # install ended up with thinking off and a fresh install had it on, from
+    # the same version. Defaults live in config.rs.
+    info "Keeping existing config at $CONFIG_FILE"
 
-path = sys.argv[1]
-with open(path) as f:
-    content = f.read()
-
-def ensure_field(content, section_header, key, default_value):
-    """Add key=value after section_header if key is not already present."""
-    # Check if the key already exists anywhere (simple check)
-    if re.search(rf'^\s*{re.escape(key)}\s*=', content, re.MULTILINE):
-        return content
-    # Find the section and insert after it
-    pattern = rf'({re.escape(section_header)}[^\[]*)'
-    def inserter(m):
-        block = m.group(1).rstrip()
-        return block + f'\n{key} = {default_value}\n'
-    new_content = re.sub(pattern, inserter, content, count=1, flags=re.DOTALL)
-    return new_content
-
-# Ensure agent section fields
-content = ensure_field(content, '[agent]', 'context_strategy', '"compaction"')
-content = ensure_field(content, '[agent]', 'thinking_mode', 'false')
-content = ensure_field(content, '[agent]', 'disabled_tools', '[]')
-content = ensure_field(content, '[agent]', 'permission_mode', '"default"')
-
-# Ensure each endpoint has max_output_tokens and request_timeout_secs
-# For endpoints we insert after each [[models.endpoints]] block
-def update_endpoints(content):
-    # Find each [[models.endpoints]] block and ensure required fields are present.
-    # Each block ends at the next [[...]] section header.
-    def fix_block(m):
-        block = m.group(0)
-        if not re.search(r'^\s*max_output_tokens\s*=', block, re.MULTILINE):
-            block = block.rstrip('\n') + '\nmax_output_tokens = 16384\n'
-        if not re.search(r'^\s*request_timeout_secs\s*=', block, re.MULTILINE):
-            block = block.rstrip('\n') + '\nrequest_timeout_secs = 500\n'
-        return block
-    # Match each endpoint block: from [[models.endpoints]] up to next [ section or end
-    return re.sub(
-        r'\[\[models\.endpoints\]\].*?(?=\n\[|\Z)',
-        fix_block,
-        content,
-        flags=re.DOTALL
-    )
-
-content = update_endpoints(content)
-
-with open(path, 'w') as f:
-    f.write(content)
-
-# Extract endpoint names and URLs for connection testing
-import json
-endpoints = []
-for m in re.finditer(r'\[\[models\.endpoints\]\](.*?)(?=\n\[|\Z)', content, re.DOTALL):
-    block = m.group(1)
-    name  = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, re.MULTILINE)
-    url   = re.search(r'^\s*base_url\s*=\s*"([^"]+)"', block, re.MULTILINE)
-    if name and url:
-        endpoints.append((name.group(1), url.group(1)))
-
-print("Config updated.")
-print(json.dumps(endpoints))
-PYEOF
-    ok "Config updated at $CONFIG_FILE"
-
-    # Ping each existing endpoint
-    ENDPOINTS_JSON=$(python3 - "$CONFIG_FILE" << 'PYEOF2'
-import sys, re, json
-content = open(sys.argv[1]).read()
-endpoints = []
-for m in re.finditer(r'\[\[models\.endpoints\]\](.*?)(?=\n\[|\Z)', content, re.DOTALL):
-    block = m.group(1)
-    name = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, re.MULTILINE)
-    url  = re.search(r'^\s*base_url\s*=\s*"([^"]+)"', block, re.MULTILINE)
-    if name and url: endpoints.append([name.group(1), url.group(1)])
-print(json.dumps(endpoints))
-PYEOF2
-)
     echo ""
     echo -e "  ${BOLD}Testing existing endpoints...${RESET}"
-    python3 -c "import json; eps=json.loads('$ENDPOINTS_JSON'); [print(e[0]+'|'+e[1]) for e in eps]" | \
+    # name/base_url out of each [[models.endpoints]] block. Only these two
+    # keys, and only inside an endpoint block, so this needs no knowledge of
+    # the schema beyond what it prints.
+    awk '
+        # Flush before starting the next one: endpoint blocks sit back to
+        # back, and resetting without printing dropped every one of them.
+        /^[[:space:]]*\[\[models\.endpoints\]\]/ {
+            if (inblock && name != "" && url != "") print name "|" url
+            inblock = 1; name = ""; url = ""; next
+        }
+        /^[[:space:]]*\[/ {
+            if (inblock && name != "" && url != "") print name "|" url
+            inblock = 0; name = ""; url = ""
+        }
+        inblock && /^[[:space:]]*name[[:space:]]*=/ {
+            if (match($0, /"[^"]*"/)) name = substr($0, RSTART + 1, RLENGTH - 2)
+        }
+        inblock && /^[[:space:]]*base_url[[:space:]]*=/ {
+            if (match($0, /"[^"]*"/)) url = substr($0, RSTART + 1, RLENGTH - 2)
+        }
+        END { if (inblock && name != "" && url != "") print name "|" url }
+    ' "$CONFIG_FILE" |
     while IFS='|' read -r EP_NAME EP_URL; do
         if curl -sf --max-time 5 "${EP_URL}/models" > /dev/null 2>&1 || \
            curl -sf --max-time 5 "${EP_URL}/v1/models" > /dev/null 2>&1; then

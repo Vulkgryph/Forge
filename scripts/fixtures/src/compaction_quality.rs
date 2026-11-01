@@ -219,7 +219,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut window = 6000u32;
     let mut turn_timeout = 240u64;
     let mut keep = false;
-    let mut endpoint_type = "open_ai_compatible".to_string();
+    let mut endpoint_type = "open_ai".to_string();
     let mut endpoint: Option<String> = None;
 
     let mut i = 0;

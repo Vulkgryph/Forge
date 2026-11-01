@@ -18,13 +18,25 @@ pub struct ModelsConfig {
     pub web_tool_model: Option<String>,
 }
 
+/// The wire format an endpoint speaks.
+///
+/// The aliases are not decoration. CONFIGURATION.md told people to write
+/// `openai` for this, and `accept_edits` and friends for `permission_mode`
+/// below — spellings the parser never accepted. There is no fallback for an
+/// unknown variant: the config fails to parse and the agent exits with
+/// *Failed to parse config*, so following the documentation produced an agent
+/// that would not start at all.
+///
+/// Both spellings are accepted rather than only the documentation being
+/// corrected, because a config already written from those instructions is on
+/// somebody's disk and is not improved by the docs changing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum EndpointType {
-    #[serde(rename = "open_ai")]
+    #[serde(rename = "open_ai", alias = "openai", alias = "open_ai_compatible")]
     OpenAi,
     #[serde(rename = "anthropic")]
     Anthropic,
-    #[serde(rename = "chatgpt_codex")]
+    #[serde(rename = "chatgpt_codex", alias = "chatgpt-codex", alias = "codex")]
     ChatGptCodex,
 }
 
@@ -156,12 +168,20 @@ fn default_anthropic_budget_tokens() -> u32 {
     8192
 }
 
+/// How much the agent may do without asking.
+///
+/// camelCase is the canonical spelling, and the snake_case aliases are what
+/// the documentation asked for — see the note on `EndpointType`. Three of the
+/// five documented modes did not parse.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionMode {
     Default,
+    #[serde(alias = "accept_edits")]
     AcceptEdits,
+    #[serde(alias = "bypass_permissions")]
     BypassPermissions,
+    #[serde(alias = "dont_ask")]
     DontAsk,
     Plan,
 }
@@ -307,10 +327,28 @@ pub struct AgentConfig {
     /// Off by default — nothing changes unless a user opts in.
     #[serde(default)]
     pub offline_mode: bool,
+
+    /// Carry on by itself when a resumed session was interrupted mid-turn.
+    ///
+    /// A process that stops while a turn is running — a crash, a kill, a
+    /// machine going away — leaves the work half done. Resuming restored the
+    /// history and then waited to be told to continue, so the session sat
+    /// doing nothing until somebody typed "carry on", which is a question only
+    /// the log can answer and it already does: the last recorded run state is
+    /// `Running`.
+    ///
+    /// On by default, because waiting was never the intent. Set false to be
+    /// asked instead.
+    #[serde(default = "default_continue_interrupted")]
+    pub continue_interrupted: bool,
 }
 
 fn default_forced_shell_background_secs() -> u64 {
     300
+}
+
+fn default_continue_interrupted() -> bool {
+    true
 }
 
 fn default_auto_approve_reads() -> bool {
@@ -501,6 +539,7 @@ impl Default for AppConfig {
                 min_shell_timeout_secs: 0,
                 forced_shell_background_secs: default_forced_shell_background_secs(),
                 offline_mode: false,
+            continue_interrupted: default_continue_interrupted(),
             },
         }
     }
@@ -1239,3 +1278,49 @@ mod installer_config_tests {
 
 
 
+
+#[cfg(test)]
+mod config_spelling_tests {
+
+    /// Every spelling the documentation has ever told somebody to write must
+    /// parse.
+    ///
+    /// Found by copying a config snippet out of CONFIGURATION.md into a test
+    /// fixture: the agent exited with *Failed to parse config* twice in a row,
+    /// first on `endpoint_type = "openai"` and then on
+    /// `permission_mode = "bypass_permissions"`. There is no fallback for an
+    /// unknown variant, so a documented value that does not parse is not a
+    /// cosmetic error — it is an agent that will not start.
+    #[test]
+    fn the_spellings_the_documentation_asked_for_all_parse() {
+        for value in ["open_ai", "openai", "anthropic", "chatgpt_codex"] {
+            let parsed: Result<super::EndpointType, _> =
+                serde_json::from_str(&format!("\"{value}\""));
+            assert!(parsed.is_ok(), "endpoint_type = {value:?} does not parse");
+        }
+        for value in [
+            "default",
+            "acceptEdits",
+            "accept_edits",
+            "bypassPermissions",
+            "bypass_permissions",
+            "dontAsk",
+            "dont_ask",
+            "plan",
+        ] {
+            let parsed: Result<super::PermissionMode, _> =
+                serde_json::from_str(&format!("\"{value}\""));
+            assert!(parsed.is_ok(), "permission_mode = {value:?} does not parse");
+        }
+    }
+
+    /// And a value nobody documented still fails, so the aliases have not
+    /// turned this into a field that accepts anything.
+    #[test]
+    fn an_invented_spelling_still_fails() {
+        let bad: Result<super::PermissionMode, _> = serde_json::from_str("\"yolo\"");
+        assert!(bad.is_err());
+        let bad: Result<super::EndpointType, _> = serde_json::from_str("\"gemini\"");
+        assert!(bad.is_err());
+    }
+}

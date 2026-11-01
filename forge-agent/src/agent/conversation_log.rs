@@ -252,6 +252,35 @@ impl ConversationLog {
     /// Needed by compaction so the agent can be told that everything it just
     /// lost is still on disk and readable. The log has always known; nothing
     /// asked it.
+    /// The last run state the session recorded, if any.
+    ///
+    /// `Running` is written when a turn starts and a terminal state when it
+    /// ends, so a log whose last run state is `Running` belonged to a process
+    /// that stopped mid-turn — it crashed, was killed, or the machine went
+    /// away. Nothing read this back until now: a resumed session restored the
+    /// history and then sat waiting to be told to carry on, which is work
+    /// stopped for no reason the user caused.
+    ///
+    /// Read by scanning forward rather than by seeking from the end. The
+    /// records are one JSON object per line and a run state is small, so the
+    /// cost is reading the file; doing it once at resume is not the thing to
+    /// optimise, and a reverse scan over variable-length lines is where the
+    /// bugs would be.
+    pub fn last_run_state(&self) -> Option<RunState> {
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        let mut last = None;
+        for line in text.lines() {
+            // Cheap reject before parsing: most records are messages.
+            if !line.contains("\"run_state\"") {
+                continue;
+            }
+            if let Ok(LogRecord::RunState(record)) = serde_json::from_str::<LogRecord>(line) {
+                last = Some(record.state);
+            }
+        }
+        last
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -1079,5 +1108,59 @@ mod meta_tests {
             "meta.json was observed existing and unparseable after {reads} reads, \
              so a reader can see a session that cannot be resumed"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_state_tests {
+    use super::*;
+
+    fn log_at(dir: &std::path::Path) -> ConversationLog {
+        ConversationLog::open(&dir.join("conversation.jsonl")).expect("open")
+    }
+
+    /// A process that stopped mid-turn leaves `Running` as the last word, and
+    /// that is the whole signal a resume needs. Nothing read it back before,
+    /// so a crashed session waited to be told to carry on.
+    #[test]
+    fn a_turn_that_never_ended_reads_as_running() {
+        let dir = std::env::temp_dir().join(format!("forge-runstate-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = log_at(&dir);
+        log.log_run_state(RunState::WaitingUser).unwrap();
+        log.log_message(&crate::api::Message::user("do the thing")).unwrap();
+        log.log_run_state(RunState::Running).unwrap();
+        // and then the process goes away — nothing terminal is written.
+        assert!(matches!(log.last_run_state(), Some(RunState::Running)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn that finished must not read as interrupted, or every resume
+    /// would start working by itself.
+    #[test]
+    fn a_finished_turn_does_not_read_as_running() {
+        let dir = std::env::temp_dir().join(format!("forge-runstate-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = log_at(&dir);
+        log.log_run_state(RunState::Running).unwrap();
+        log.log_message(&crate::api::Message::assistant("done")).unwrap();
+        log.log_run_state(RunState::WaitingUser).unwrap();
+        assert!(matches!(log.last_run_state(), Some(RunState::WaitingUser)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session with no run state recorded at all — an old log, or one that
+    /// died before its first turn — is not interrupted either.
+    #[test]
+    fn a_log_with_no_run_state_is_not_interrupted() {
+        let dir = std::env::temp_dir().join(format!("forge-runstate-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = log_at(&dir);
+        log.log_message(&crate::api::Message::user("hello")).unwrap();
+        assert!(log.last_run_state().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

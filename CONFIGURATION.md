@@ -28,7 +28,7 @@ name     = "Claude Sonnet 4.6"       # what you see in the model picker
 base_url = "https://api.anthropic.com"
 model_id = "claude-sonnet-4-6"
 api_key  = "…"                       # omit to read it from the environment
-endpoint_type = "anthropic"          # "openai" (default) or "anthropic"
+endpoint_type = "anthropic"          # "open_ai" (default) | "anthropic" | "chatgpt_codex"
 max_context_tokens  = 200000
 max_output_tokens   = 16384          # per response; default 16384
 request_timeout_secs = 500           # default 500
@@ -36,7 +36,12 @@ request_timeout_secs = 500           # default 500
 
 `endpoint_type` is the **wire format**, not the vendor: anything that speaks
 the OpenAI chat-completions shape — vLLM, llama.cpp, LM Studio, Ollama, mlx —
-is `openai`, whoever made the model.
+is `open_ai`, whoever made the model.
+
+Spelled with the underscore. `openai` is not accepted and does not fall back
+to anything: the config fails to parse and the agent exits with *Failed to
+parse config*, which is a hard stop rather than a default. This document said
+`openai` until it was found by a test fixture copied out of it.
 
 ### `model_id = "auto"`
 
@@ -111,10 +116,11 @@ max_history_messages = 0       # 0 = no cap; let the strategy decide
 disabled_tools = []
 min_shell_timeout_secs      = 0
 forced_shell_background_secs = 0
-thinking_mode = false
+thinking_mode = true           # false forces reasoning off where the endpoint has not set it
 auto_approve_reads  = true     # reading a file does not ask
 auto_approve_writes = false    # writing one does
 offline_mode = false           # no network beyond the model call itself
+continue_interrupted = true    # pick up a turn a dead process left unfinished
 ```
 
 Every key here has a default, so a `[agent]` table naming only the one you
@@ -131,6 +137,26 @@ every `read_file` waits for you.
 `auto_approve_writes` is off, and `permission_mode` is the better way to lift
 it: `accept_edits` lets edits through while commands still ask. Setting this
 key instead approves writes in *every* mode short of plan.
+
+### `continue_interrupted`
+
+A process that stops while a turn is running — a crash, a kill, a machine going
+away — leaves the work half done. Resuming that session restores the history
+and then, before this, waited to be told to carry on: the session sat doing
+nothing until somebody typed "continue", which is a stop nobody asked for.
+
+It now continues by itself, and says so in the transcript rather than quietly
+starting work. The log is what decides: `Running` is written when a turn starts
+and a terminal state when it ends, so `Running` as the last record means the
+process went away mid-turn. It continues only when the last message is also
+*yours* — if the assistant had already answered, the turn got far enough to
+produce something and picking it up again would repeat work rather than resume
+it.
+
+Nothing is re-sent and no synthetic message is added: the turn runs on the
+history as restored, which is the work that was interrupted.
+
+Set `false` to be asked instead.
 
 ### `offline_mode`
 
@@ -224,9 +250,10 @@ instead of waiting forever. `default_model` sends subagents to a named endpoint
 — a cheaper one for mechanical work, say — and unset means they use whatever
 the parent is using.
 
-A message sent while subagents are running reaches all of them unless it starts
-with `@name`, which addresses one. See [Addressing one
-subagent](forge-agent/README.md#addressing-one-subagent).
+A message sent while subagents are running goes to the main agent alone, which
+decides whether any subagent needs to know; `@name` addresses one directly. See
+[Talking to the agent while subagents
+work](forge-agent/README.md#talking-to-the-agent-while-subagents-work).
 
 The scratchpad is a working area that is not yours: `auto_approve_writes`
 applies only to writes *into* it, because a scratch area that asks permission

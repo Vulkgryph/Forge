@@ -6,6 +6,34 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP_NAME="Forge IDE"
+
+# Refuse while something is running out of the bundle this would rewrite.
+#
+# Signing rewrites the executables inside it, and macOS validates each page of
+# a running process against the signature recorded when the file was mapped, so
+# re-signing a bundle a window is running from can kill that window with
+# `CODESIGNING, Code 2, Invalid Page`. This repository's own IDE windows run
+# from `target/dist/Forge IDE.app` — some of them for months — and the agent
+# sessions they host go down with them.
+#
+# Checked before anything is built, because a check that runs after two minutes
+# of compiling is one you work around. RELEASING.md already warned about this in
+# prose and the prose did not stop it. Set FORGE_PACKAGE_ANYWAY=1 to override.
+BUNDLE_PATH="$(pwd)/../target/dist/${APP_NAME}.app"
+if [ -z "${FORGE_PACKAGE_ANYWAY:-}" ]; then
+    in_use="$(pgrep -fl "target/dist/${APP_NAME}.app" 2>/dev/null | grep -v pgrep || true)"
+    if [ -n "$in_use" ]; then
+        echo "!!! Something is running from the bundle this would re-sign:" >&2
+        printf '%s\n' "$in_use" | cut -c1-100 | sed 's/^/      /' >&2
+        echo >&2
+        echo "    Re-signing it can kill those processes — and any agent session" >&2
+        echo "    they are hosting — with CODESIGNING, Invalid Page. Nothing has" >&2
+        echo "    been built or signed." >&2
+        echo >&2
+        echo "    Quit them first, or set FORGE_PACKAGE_ANYWAY=1 if you are sure." >&2
+        exit 1
+    fi
+fi
 # Reverse-DNS from vulkgryph.com, matching the Developer ID this is signed
 # with. It was com.windingcreek.forge-ide, which no longer names anything.
 #

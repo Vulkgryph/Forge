@@ -437,11 +437,19 @@ Forge supports two context management modes:
 
 For remote work over SSH, use non-interactive commands such as `ssh host 'cd /path/to/repo && command'`. Before modifying files in a remote directory, Forge instructs the agent to verify that Git is installed and that the directory is inside a Git worktree. If Git is missing, the agent must ask before installing it unless the session was started with `--dangerously-allow-all`.
 
-### Addressing one subagent
+### Talking to the agent while subagents work
 
-A message sent while subagents are working goes to all of them, which is
-rarely what you meant when one of them is the one going wrong. Begin the
-message with `@name` to reach that one alone:
+A message sent while subagents are running goes to the **main agent only**. It
+is the one that knows what each subagent is for, so it decides whether any of
+them needs to hear about it — and it can answer you there and then rather than
+after the batch finishes.
+
+It passes things on with `message_subagent`, which is offered to it only while
+a delegation is outstanding. Nothing else is: starting a delegation from inside
+a delegation is prevented by not offering the tool rather than by asking it not
+to.
+
+To reach one subagent yourself, begin the message with `@name`:
 
 ```
 @explore stop reading tests, the loader is in src/boot.rs
@@ -450,9 +458,9 @@ message with `@name` to reach that one alone:
 The name is matched case-insensitively against both the subagent's id and the
 kind of agent it is, so `@explore` reaches the exploring subagent whether or
 not you know its id. The address is stripped before delivery, so what it reads
-is the instruction and not the routing. A name nobody answers to falls back to
-reaching everyone, rather than being silently dropped — a message that went
-nowhere is worse than one that went wide.
+is the instruction and not the routing. A name nobody answers to is treated as
+a message to the main agent and reported as such — it is neither broadcast to
+everyone nor silently dropped.
 
 ### Background commands
 

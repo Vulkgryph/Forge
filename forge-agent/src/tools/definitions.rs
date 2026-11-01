@@ -445,6 +445,54 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+/// The tool the parent uses to pass something on to a subagent that is still
+/// running.
+///
+/// Offered only while a delegation is in flight, and only to the parent. A
+/// message the user sends mid-delegation goes to the parent alone — it is the
+/// one that knows what each subagent is for and whether the news changes
+/// anything — so this is how it acts on that judgement. Without it the choice
+/// did not exist: the only way into a running subagent's mailbox was a relay
+/// that sent to all of them at once, which is what it replaced.
+///
+/// `running` is the subagents it may address, named so the model cannot
+/// invent one.
+pub fn message_subagent_definition(running: &[(String, String)]) -> ToolDefinition {
+    let who = running
+        .iter()
+        .map(|(id, kind)| format!("{id} (a {kind} agent)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ToolDefinition {
+        tool_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "message_subagent".to_string(),
+            description: format!(
+                "Pass a message to one subagent that is still running. Use it when something \
+                 the user just said changes what that subagent should do, or answers a question \
+                 it is blocked on. The message is queued at the subagent's next turn boundary \
+                 and never interrupts a call in flight, and it arrives labelled as coming from \
+                 the user. Do not relay things that do not affect its task — a subagent reading \
+                 an irrelevant message spends its own context on it. Currently running: {who}."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "subagent": {
+                        "type": "string",
+                        "description": "Which subagent to reach: its id, or the kind of agent it is"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "What to tell it"
+                    }
+                },
+                "required": ["subagent", "message"]
+            }),
+        },
+    }
+}
+
 /// Build the delegate_task tool definition, dynamically listing available agents.
 pub fn delegate_task_definition(available_agents: &[AgentDefinition]) -> ToolDefinition {
     let agent_list: Vec<String> = available_agents

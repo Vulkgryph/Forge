@@ -21,7 +21,8 @@ use crate::api::{ApiClient, Message, ToolCall};
 use crate::config::{AgentConfig, AppConfig};
 use crate::tools::ToolKind;
 use crate::tools::{
-    ask_question_definition, delegate_task_definition, enter_plan_mode_definition, ToolExecutor,
+    ask_question_definition, delegate_task_definition, enter_plan_mode_definition,
+    message_subagent_definition, ToolExecutor,
 };
 
 /// One command still running in the background, as a person needs to see it.
@@ -361,6 +362,14 @@ pub enum PersistEndpoint {
 #[derive(Debug, Clone)]
 pub enum UserAction {
     SendMessage(String),
+    /// Pick up a turn that a dead process left unfinished.
+    ///
+    /// Deliberately not a `SendMessage`: the history already ends with the
+    /// user's message, and sending a synthetic one would both duplicate it and
+    /// put words in their mouth in a transcript they will read later. This
+    /// runs a turn on the history as restored, which is exactly the work that
+    /// was interrupted.
+    ContinueInterrupted,
     /// Stop one background command by id, without going through the model.
     KillBackground(String),
     ApproveAction(String),
@@ -931,6 +940,33 @@ impl Agent {
     }
 
     pub async fn run(&mut self) -> Result<()> {
+        // A session that stopped mid-turn carries on by itself.
+        //
+        // The log says so: `Running` is written when a turn starts and a
+        // terminal state when it ends, so `Running` as the last word means the
+        // process went away with work outstanding. Nothing read that back — a
+        // resumed session restored its history and then waited to be told to
+        // continue, which is a stop nobody asked for and the reason sessions
+        // had to be nudged by hand after a crash.
+        //
+        // Only when there is something to continue *from*: the last message
+        // has to be the user's, meaning no answer was produced. If the last
+        // message is the assistant's, the turn got far enough to say something
+        // and picking it up again would repeat work rather than resume it.
+        let interrupted = self.app_config.agent.continue_interrupted
+            && matches!(self.log.last_run_state(), Some(RunState::Running))
+            && self
+                .history
+                .last()
+                .is_some_and(|m| m.role == "user");
+
+        if interrupted {
+            // Queued rather than called: the loop below owns turn execution,
+            // and `deferred_actions` is drained before it waits on input, so
+            // this starts the turn without a round trip through the client.
+            self.deferred_actions.push_back(UserAction::ContinueInterrupted);
+        }
+
         let _ = self.log.log_run_state(RunState::WaitingUser);
         let _ = self
             .event_tx
@@ -964,6 +1000,27 @@ impl Agent {
                     while let Some(queued) = self.queued_user_messages.pop_front() {
                         self.run_user_turn(queued).await?;
                     }
+                }
+                UserAction::ContinueInterrupted => {
+                    // Said out loud. A session that starts working on its own
+                    // looks like it is doing something nobody asked for unless
+                    // it explains why, and "the last process died here" is the
+                    // explanation.
+                    let _ = self.event_tx.send(AgentEvent::AssistantMessage(
+                        "[The previous session stopped while this turn was still \
+                         running. Carrying on from where it left off — nothing \
+                         needs to be re-sent.]"
+                            .to_string(),
+                    ));
+                    let _ = self.log.log_run_state(RunState::Running);
+                    let result = self.process_turn().await;
+                    let _ = self.log.log_run_state(RunState::WaitingUser);
+                    if let Err(e) = result {
+                        let _ = self
+                            .event_tx
+                            .send(AgentEvent::Error(format!("Could not continue: {e}")));
+                    }
+                    let _ = self.event_tx.send(AgentEvent::Done);
                 }
                 UserAction::BgDone {
                     id,
@@ -2314,52 +2371,75 @@ impl Agent {
                                                 }
                                             }
                                             Some(UserAction::SendMessage(msg)) => {
-                                                // Down to whoever is working, as well as
-                                                // queued here. Queued alone meant the message
-                                                // was not acted on until the subagents had
-                                                // finished — which for a long delegation is
-                                                // after it no longer matters.
+                                                // To the parent, not to the subagents.
                                                 //
-                                                // Relayed to all of them, and labelled as a
-                                                // user message rather than an instruction from
-                                                // the parent, because this cannot tell which
-                                                // one it was meant for. Each decides whether it
-                                                // changes what it is doing. Queued at their next
-                                                // turn boundary, never interrupting a call in
-                                                // flight.
-                                                if !metas.is_empty() {
-                                                    // `@name` picks one out; anything
-                                                    // else still goes to all of them.
-                                                    let (addr, body) = relay_address(&msg);
-                                                    let targets: Vec<_> = match addr {
-                                                        Some(name) => metas.iter()
-                                                            .filter(|m| relay_matches(name, &m.sub_id, &m.agent_type))
-                                                            .collect(),
-                                                        None => metas.iter().collect(),
-                                                    };
-                                                    // An address nobody answers to is a
-                                                    // typo, and silently reaching nobody
-                                                    // is the worst outcome — fall back to
-                                                    // everyone rather than drop it.
-                                                    let (targets, body) = if targets.is_empty() {
-                                                        (metas.iter().collect::<Vec<_>>(), msg.as_str())
-                                                    } else {
-                                                        (targets, body)
-                                                    };
-                                                    for meta in &targets {
+                                                // It used to go to every one of them as well as
+                                                // being queued here, on the reasoning that
+                                                // queueing alone meant nothing happened until the
+                                                // batch finished. That solved the delay by
+                                                // broadcasting: a message meant for the parent
+                                                // reached five subagents, each spent context
+                                                // reading it, and each decided separately whether
+                                                // it applied to them.
+                                                //
+                                                // The parent is the one that knows what each
+                                                // subagent is for, so it gets the message and
+                                                // decides. `message_subagent` is how it passes
+                                                // anything on, and the delay is gone because it
+                                                // answers here rather than after the batch.
+                                                let (addr, body) = relay_address(&msg);
+                                                let addressed = addr.and_then(|name| {
+                                                    metas.iter().find(|m| {
+                                                        relay_matches(name, &m.sub_id, &m.agent_type)
+                                                    })
+                                                });
+                                                match addressed {
+                                                    // `@name` is the user overriding that
+                                                    // judgement, so it goes where they aimed it
+                                                    // and nowhere else.
+                                                    Some(meta) => {
                                                         let _ = meta.approval_tx.send(
                                                             UserAction::SendMessage(body.to_string()),
                                                         );
+                                                        let _ = self.event_tx.send(
+                                                            AgentEvent::AssistantMessage(format!(
+                                                                "[Sent to {}: \"{}\"]",
+                                                                meta.sub_id,
+                                                                preview_text(body)
+                                                            )),
+                                                        );
                                                     }
-                                                    let _ = self.event_tx.send(
-                                                        AgentEvent::AssistantMessage(format!(
-                                                            "[Relayed to {} running subagent(s): \"{}\"]",
-                                                            metas.len(),
-                                                            preview_text(&msg)
-                                                        )),
-                                                    );
+                                                    None => {
+                                                        // An address nobody answers to is a typo.
+                                                        // It is not broadcast — that is how a
+                                                        // misspelling used to reach everyone — and
+                                                        // not dropped either.
+                                                        if let Some(name) = addr {
+                                                            let _ = self.event_tx.send(
+                                                                AgentEvent::Error(format!(
+                                                                    "No running subagent answers to \
+                                                                     @{name}; treating it as a \
+                                                                     message to you."
+                                                                )),
+                                                            );
+                                                        }
+                                                        let running: Vec<(String, String)> = metas
+                                                            .iter()
+                                                            .map(|m| (m.sub_id.clone(), m.agent_type.clone()))
+                                                            .collect();
+                                                        let forwards =
+                                                            self.reply_while_delegating(&msg, &running).await;
+                                                        for (target, text) in forwards {
+                                                            if let Some(meta) = metas.iter().find(|m| {
+                                                                relay_matches(&target, &m.sub_id, &m.agent_type)
+                                                            }) {
+                                                                let _ = meta.approval_tx.send(
+                                                                    UserAction::SendMessage(text),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                 }
-                                                self.queue_user_message(msg);
                                             }
                                             Some(UserAction::CancelRun) => {
                                                 // Actually abort the running tasks — previously this
@@ -4709,6 +4789,84 @@ impl Agent {
         }))
     }
 
+    /// Answer the user while a delegation is still outstanding.
+    ///
+    /// The parent is parked in a `select!` waiting for subagent results, so it
+    /// cannot take an ordinary turn — that is what made a mid-delegation
+    /// message useless until the batch finished, and why it used to be
+    /// broadcast to the subagents instead. This is a single model call with
+    /// the conversation as it stands, so the two of you can talk while the
+    /// work goes on.
+    ///
+    /// Exactly one tool is offered: `message_subagent`. Nothing else, and
+    /// `delegate_task` least of all — starting a delegation from inside a
+    /// delegation is the re-entrancy this avoids by construction rather than
+    /// by asking the model not to. One round of calls, not a loop, because
+    /// this is a conversation and not a turn.
+    ///
+    /// Returns what the parent chose to pass on, as (subagent, message); the
+    /// caller owns the channels and does the sending.
+    async fn reply_while_delegating(
+        &mut self,
+        msg: &str,
+        running: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let user_msg = Message::user(msg);
+        self.history.push(user_msg.clone());
+        let _ = self.log.log_message(&user_msg);
+        self.message_count += 1;
+
+        let tools = vec![message_subagent_definition(running)];
+        let response = match self.client.chat(&self.model_id, &self.history, &tools).await {
+            Ok(r) => r,
+            Err(e) => {
+                // Said rather than swallowed: the user is waiting for an
+                // answer, and silence here looks like the message was lost.
+                let _ = self.event_tx.send(AgentEvent::Error(format!(
+                    "Could not answer while the subagents are running: {e}"
+                )));
+                return Vec::new();
+            }
+        };
+
+        let Some(choice) = response.choices.first() else { return Vec::new() };
+        let text = choice.message.content.clone().unwrap_or_default();
+        let calls = choice.message.tool_calls.clone().unwrap_or_default();
+
+        let mut forwards: Vec<(String, String)> = Vec::new();
+        for call in &calls {
+            if call.function.name != "message_subagent" {
+                continue;
+            }
+            let args: serde_json::Value =
+                serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::Value::Null);
+            let target = args.get("subagent").and_then(|v| v.as_str()).unwrap_or_default();
+            let body = args.get("message").and_then(|v| v.as_str()).unwrap_or_default();
+            if target.is_empty() || body.is_empty() {
+                continue;
+            }
+            forwards.push((target.to_string(), body.to_string()));
+            let _ = self.event_tx.send(AgentEvent::AssistantMessage(format!(
+                "[Passed to {target}: \"{}\"]",
+                preview_text(body)
+            )));
+        }
+
+        // The reply, and the record of it. Logged so a resume sees that this
+        // exchange happened — it is part of the conversation, not an aside.
+        if !text.trim().is_empty() {
+            let reply = Message::assistant(&text);
+            self.history.push(reply.clone());
+            let _ = self.log.log_message(&reply);
+            let _ = self.event_tx.send(AgentEvent::AssistantMessage(text));
+        } else if forwards.is_empty() {
+            let _ = self.event_tx.send(AgentEvent::AssistantMessage(
+                "[Noted while the subagents finish]".to_string(),
+            ));
+        }
+        forwards
+    }
+
     fn queue_user_message(&mut self, msg: String) {
         let trimmed = msg.trim();
         if trimmed.is_empty() {
@@ -6073,6 +6231,62 @@ fn unanswered_tool_calls<'a>(history: &[Message], tool_calls: &'a [ToolCall]) ->
 mod tests {
     use super::*;
 
+    /// A message sent while subagents run goes to the parent, not to them.
+    ///
+    /// Reported from use: "the main agent and subagent both get the message".
+    /// They did — it was relayed to every one of them *and* queued for the
+    /// parent, so five subagents each spent context deciding whether a
+    /// message aimed at the parent applied to them.
+    ///
+    /// The routing is decided by `relay_address` plus `relay_matches` against
+    /// the running set, so that decision is what this asserts: an unaddressed
+    /// message resolves to no subagent, which is the parent's.
+    #[test]
+    fn an_unaddressed_message_reaches_no_subagent() {
+        let running = [("sub-1".to_string(), "explore".to_string()),
+                       ("sub-2".to_string(), "bash".to_string())];
+        let msg = "actually the loader is in src/boot.rs";
+        let (addr, body) = relay_address(msg);
+        assert!(addr.is_none(), "an ordinary message must carry no address");
+        assert_eq!(body, msg, "and must not be rewritten");
+        let hit = running.iter().find(|(id, kind)| {
+            addr.is_some_and(|n| relay_matches(n, id, kind))
+        });
+        assert!(hit.is_none(), "it resolved to a subagent: {hit:?}");
+    }
+
+    /// `@name` is the user overriding that, and it reaches exactly one.
+    #[test]
+    fn an_addressed_message_reaches_only_the_one_named() {
+        let running = [("sub-1".to_string(), "explore".to_string()),
+                       ("sub-2".to_string(), "bash".to_string())];
+        let (addr, body) = relay_address("@bash stop running the suite");
+        let name = addr.expect("an address");
+        let hits: Vec<&(String, String)> = running
+            .iter()
+            .filter(|(id, kind)| relay_matches(name, id, kind))
+            .collect();
+        assert_eq!(hits.len(), 1, "reached {hits:?}");
+        assert_eq!(hits[0].0, "sub-2");
+        assert_eq!(body, "stop running the suite", "the address is stripped");
+    }
+
+    /// A misspelled address must not fall back to everyone, which is what it
+    /// used to do — the worst of both: not what was meant, and sent wide.
+    #[test]
+    fn a_misspelled_address_reaches_nobody() {
+        let running = [("sub-1".to_string(), "explore".to_string())];
+        let (addr, _) = relay_address("@explorer look at the header");
+        let name = addr.expect("an address");
+        let hits = running
+            .iter()
+            .filter(|(id, kind)| relay_matches(name, id, kind))
+            .count();
+        assert_eq!(hits, 0, "a typo matched a subagent");
+        // The caller turns this into a message for the parent and says so,
+        // rather than broadcasting or dropping it.
+    }
+
     /// A moderation refusal must not be read as an oversized request —
     /// anywhere, not only in the main path.
     ///
@@ -6724,7 +6938,13 @@ mod deferred_action_tests {
     fn parked_actions_are_drained_before_waiting() {
         let src = include_str!("core.rs");
         let at = src.find("pub async fn run(&mut self)").expect("the main loop");
-        let body = &src[at..at + 2500];
+        // From the loop itself, not a fixed number of bytes after the
+        // function opens. A window of 2500 characters was enough until a few
+        // lines were added to the prelude, at which point this failed with
+        // "no drain in the main loop" — which reads as the drain having been
+        // removed rather than as the window being too small.
+        let loop_at = at + src[at..].find("\n        loop {").expect("the loop in run()");
+        let body = &src[loop_at..];
         let pop = body.find("deferred_actions.pop_front()").expect("no drain in the main loop");
         let recv = body.find("action_rx.recv()").expect("no channel receive in the main loop");
         assert!(

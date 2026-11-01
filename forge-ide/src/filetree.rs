@@ -446,7 +446,8 @@ impl FileTree {
                     } else {
                         4.0
                     };
-                    let name_width = (row_rect.right() - badge_room - text_x).max(16.0);
+                    let name_width =
+                        crate::text::label_width(text_x, row_rect.right(), badge_room);
                     let mut job = egui::text::LayoutJob::simple_singleline(
                         name.clone(), name_font, name_color,
                     );
@@ -790,49 +791,6 @@ mod create_row_tests {
     }
 }
 
-#[cfg(test)]
-mod badge_overlap_tests {
-    /// How wide a name is allowed to be, as the tree computes it.
-    fn name_width(row_right: f32, text_x: f32, badge_room: f32) -> f32 {
-        (row_right - badge_room - text_x).max(16.0)
-    }
-
-    /// A long name must stop before the status badge rather than be painted
-    /// over it.
-    ///
-    /// The badge is anchored to the row's right edge, which is exact; the
-    /// name had no width at all, so it ran the full length of whatever it
-    /// was called and covered the letter underneath. A modified file then
-    /// looked identical to an unmodified one, but only when its name was
-    /// long — which reads as the name rendering oddly rather than as a
-    /// missing indicator.
-    #[test]
-    fn a_name_never_reaches_the_badge() {
-        let row_right = 260.0;
-        let text_x = 28.0;
-        let badge_room = 14.0 + 9.0 + 6.0;          // edge inset, letter, gap
-        let w = name_width(row_right, text_x, badge_room);
-        assert!(
-            text_x + w <= row_right - 14.0,
-            "the name may extend to {}, and the badge starts at {}",
-            text_x + w, row_right - 14.0,
-        );
-    }
-
-    /// A file with no status gets nearly the whole row, since there is
-    /// nothing to keep clear of.
-    #[test]
-    fn a_file_with_no_badge_keeps_its_width() {
-        let with = name_width(260.0, 28.0, 14.0 + 9.0 + 6.0);
-        let without = name_width(260.0, 28.0, 4.0);
-        assert!(without > with, "an unmarked file was narrowed for a badge it does not have");
-    }
-
-    /// A row too narrow to hold anything still leaves room for some text,
-    /// rather than a negative width that paints nothing.
-    #[test]
-    fn a_very_narrow_row_still_shows_something() {
-        assert!(name_width(40.0, 28.0, 29.0) >= 16.0);
-        assert!(name_width(10.0, 28.0, 29.0) >= 16.0, "a negative width would paint nothing");
-    }
-}
+// The width arithmetic and its tests live with the helper, in `crate::text`:
+// these tests used to keep their own copy of the formula, so removing the
+// floor from the real code left every one of them passing.

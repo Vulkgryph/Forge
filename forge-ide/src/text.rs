@@ -63,3 +63,103 @@ mod tests {
         }
     }
 }
+
+/// How wide a label may be when something else is anchored to the right edge.
+///
+/// `text_left` is where the label starts, `right_edge` is the row or tab's
+/// right side, and `reserved` is what has to stay clear — a git status badge,
+/// a tab's close button. The floor matters: subtracting a constant from a
+/// width that shrinks produces a negative number, and a negative width paints
+/// nothing at all rather than clipping.
+///
+/// One function rather than the expression written out at each site. Every
+/// case of this so far has been a label painted at an absolute position with
+/// no width, running over the thing beside it:
+///
+///   * a file's name covering its own modified/new indicator, so a modified
+///     file looked unmodified — but only when the name was long, which reads
+///     as the name rendering oddly rather than as a missing badge;
+///   * an agent tab's chat description running over the × that closes it;
+///   * a terminal tab's title doing the same.
+///
+/// The tests for the first one had their own copy of this arithmetic, so
+/// removing the floor from the real code left them all passing. They call
+/// this now.
+pub fn label_width(text_left: f32, right_edge: f32, reserved: f32) -> f32 {
+    (right_edge - reserved - text_left).max(16.0)
+}
+
+/// A single-line galley that stops with an ellipsis rather than overrunning.
+///
+/// `painter().text()` neither wraps nor clips — it draws the whole string
+/// wherever it is told to, which is why a label positioned by hand overruns
+/// whatever sits to its right instead of being cut off.
+pub fn elided_galley(
+    ui: &egui::Ui,
+    text: impl Into<String>,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.fonts(|f| f.layout_job(job))
+}
+
+#[cfg(test)]
+mod label_width_tests {
+    use super::label_width;
+
+    /// A long name must stop before the status badge rather than be painted
+    /// over it.
+    #[test]
+    fn a_label_never_reaches_what_is_reserved() {
+        let right = 260.0;
+        let left = 28.0;
+        let reserved = 14.0 + 9.0 + 6.0; // edge inset, letter, gap
+        let w = label_width(left, right, reserved);
+        assert!(
+            left + w <= right - 14.0,
+            "the label may extend to {}, and the badge starts at {}",
+            left + w,
+            right - 14.0
+        );
+    }
+
+    #[test]
+    fn nothing_reserved_means_a_wider_label() {
+        let with = label_width(28.0, 260.0, 14.0 + 9.0 + 6.0);
+        let without = label_width(28.0, 260.0, 4.0);
+        assert!(without > with, "an unmarked row was narrowed for a badge it does not have");
+    }
+
+    /// The floor, which is the half that was untested: a row narrower than its
+    /// own reservations must still ask for a positive width.
+    #[test]
+    fn a_very_narrow_row_still_asks_for_something() {
+        assert!(label_width(28.0, 40.0, 29.0) >= 16.0);
+        assert!(label_width(28.0, 10.0, 29.0) >= 16.0, "a negative width would paint nothing");
+    }
+
+    /// A tab is the narrowest case: 60 points wide, 8 of left padding and 22
+    /// kept clear for the ×. The title must still get room, and must not
+    /// reach the button.
+    #[test]
+    fn a_minimum_width_tab_leaves_the_close_button_alone() {
+        let tab_left = 0.0;
+        let tab_right = 60.0;
+        let text_left = tab_left + 8.0;
+        let reserved = 22.0;
+        let w = label_width(text_left, tab_right, reserved);
+        assert!(w > 0.0);
+        assert!(
+            text_left + w <= tab_right - 18.0,
+            "the title may extend to {}, and the × starts at {}",
+            text_left + w,
+            tab_right - 18.0
+        );
+    }
+}

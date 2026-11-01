@@ -1090,6 +1090,13 @@ fn paint_squiggle(p: &egui::Painter, x0: f32, x1: f32, y: f32, color: egui::Colo
 
 /// Convert a 0-based (line, col) position to a char offset in `text`.
 /// One tab in the Forge Agent panel — its own agent process + conversation.
+/// What a tab keeps clear on its right for the × that closes it.
+///
+/// The button is drawn 18 points in from the right edge and is 14–16 across,
+/// so 18 plus a small gap is what a title must not reach. Written once because
+/// two strips place it the same way and both used to let the title run over it.
+const CLOSE_ROOM: f32 = 22.0;
+
 struct AgentTab {
     session: crate::agent_panel::AgentSession,
     conv_id: String,
@@ -6536,10 +6543,21 @@ impl IdeApp {
                                         } else if resp.hovered() {
                                             ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(45,45,46));
                                         }
-                                        ui.painter().text(
-                                            egui::pos2(rect.left()+8.0, rect.center().y), egui::Align2::LEFT_CENTER,
-                                            format!("{}: {}", i + 1, tab.title), egui::FontId::proportional(11.0),
-                                            if active { egui::Color32::from_gray(220) } else { egui::Color32::from_gray(140) });
+                                        // Elided for the same reason as the agent
+                                        // tabs: the × is placed from the right
+                                        // edge, so an unbounded title covers it.
+                                        let term_color = if active { egui::Color32::from_gray(220) }
+                                                         else      { egui::Color32::from_gray(140) };
+                                        let term_text_left = rect.left() + 8.0;
+                                        let term_room = crate::text::label_width(
+                                            term_text_left, rect.right(), CLOSE_ROOM);
+                                        let term_galley = crate::text::elided_galley(
+                                            ui, format!("{}: {}", i + 1, tab.title),
+                                            egui::FontId::proportional(11.0), term_color, term_room);
+                                        ui.painter().galley(
+                                            egui::pos2(term_text_left,
+                                                       rect.center().y - term_galley.size().y / 2.0),
+                                            term_galley, term_color);
                                         let xr = egui::Rect::from_min_size(
                                             egui::pos2(rect.right()-18.0, rect.center().y-7.0), egui::vec2(14.0,14.0));
                                         let xresp = ui.interact(xr, ui.id().with(("term_close", i)), egui::Sense::click());
@@ -9293,12 +9311,20 @@ impl IdeApp {
                         ui.painter().rect_filled(rect, 0.0,
                             egui::Color32::from_rgba_premultiplied(255,255,255,8));
                     }
-                    // Title (leave room for × button)
-                    ui.painter().text(
-                        egui::pos2(rect.left()+8.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER, &title,
-                        egui::FontId::proportional(11.0),
-                        if active { egui::Color32::from_gray(220) } else { egui::Color32::from_gray(140) });
+                    // Title, cut off before the × rather than painted over it.
+                    // The comment here used to say "leave room for × button"
+                    // while nothing enforced it: `painter().text()` neither
+                    // wraps nor clips, so a chat whose description was longer
+                    // than its tab ran straight across the close button.
+                    let title_color =
+                        if active { egui::Color32::from_gray(220) } else { egui::Color32::from_gray(140) };
+                    let text_left = rect.left() + 8.0;
+                    let title_room = crate::text::label_width(text_left, rect.right(), CLOSE_ROOM);
+                    let galley = crate::text::elided_galley(
+                        ui, title.clone(), egui::FontId::proportional(11.0), title_color, title_room);
+                    ui.painter().galley(
+                        egui::pos2(text_left, rect.center().y - galley.size().y / 2.0),
+                        galley, title_color);
                     // × close button
                     let xr = egui::Rect::from_min_size(
                         egui::pos2(rect.right()-18.0, rect.center().y-8.0),

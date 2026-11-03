@@ -686,11 +686,36 @@ impl Grid {
                 .zip(std::mem::take(&mut self.wrapped)),
         );
 
-        // Join continuations back into logical lines.
+        // Where the cursor is, as a position in that list, so it can be
+        // followed through the re-break below.
+        //
+        // Without this the cursor kept its old row number while the content
+        // moved under it: at 20 columns row 3 was the tail of a wrapped line,
+        // at 12 columns row 3 was a different line entirely, and the cursor
+        // stayed at (3, 3) through the change. A shell redraws its prompt and
+        // input relative to the cursor when it gets SIGWINCH, so the redraw
+        // landed on the wrong line and the reflowed original stayed on screen
+        // — which is the duplicated prompt after a resize.
+        let cursor_abs_row = self.scrollback.len() + self.cur_row;
+        let cursor_col = self.cur_col;
+
+        // Join continuations back into logical lines, noting which one the
+        // cursor is in and how far along it sits.
         let mut logical: Vec<Vec<Cell>> = Vec::new();
-        for (cells, is_continuation) in rows {
+        let mut cursor_line: Option<(usize, usize)> = None;
+        for (index, (cells, is_continuation)) in rows.into_iter().enumerate() {
+            let continues = is_continuation && !logical.is_empty();
+            if index == cursor_abs_row {
+                let line = if continues { logical.len() - 1 } else { logical.len() };
+                let before = if continues {
+                    logical.last().map(Vec::len).unwrap_or(0)
+                } else {
+                    0
+                };
+                cursor_line = Some((line, before + cursor_col));
+            }
             match logical.last_mut() {
-                Some(last) if is_continuation => last.extend(cells),
+                Some(last) if continues => last.extend(cells),
                 _ => logical.push(cells),
             }
         }
@@ -703,17 +728,32 @@ impl Grid {
             }
         }
 
-        // Re-break at the new width.
+        // Re-break at the new width, recording where the cursor's line starts
+        // so its new row can be worked out from its offset.
         let mut fresh: Vec<(Vec<Cell>, bool)> = Vec::new();
-        for line in logical {
+        let mut cursor_at: Option<(usize, usize)> = None;
+        for (index, line) in logical.into_iter().enumerate() {
+            let starts_at = fresh.len();
+            let length = line.len();
             if line.is_empty() {
                 fresh.push((vec![Cell::blank(); new_cols], false));
-                continue;
+            } else {
+                for (i, chunk) in line.chunks(new_cols).enumerate() {
+                    let mut cells = chunk.to_vec();
+                    cells.resize(new_cols, Cell::blank());
+                    fresh.push((cells, i > 0));
+                }
             }
-            for (i, chunk) in line.chunks(new_cols).enumerate() {
-                let mut cells = chunk.to_vec();
-                cells.resize(new_cols, Cell::blank());
-                fresh.push((cells, i > 0));
+            if let Some((cursor_index, offset)) = cursor_line {
+                if cursor_index == index {
+                    // Clamped to the line: trailing blanks were trimmed above,
+                    // so a cursor sitting past the last character maps to the
+                    // end of what is left rather than off the grid.
+                    let offset = offset.min(length);
+                    let rows_here = fresh.len() - starts_at;
+                    let row_in_line = (offset / new_cols).min(rows_here.saturating_sub(1));
+                    cursor_at = Some((starts_at + row_in_line, offset % new_cols));
+                }
             }
         }
 
@@ -735,6 +775,13 @@ impl Grid {
         }
 
         self.rows = self.viewport.len();
+        if let Some((abs_row, col)) = cursor_at {
+            // `split` rows went to history; the rest is the viewport. A cursor
+            // that ended up in history is pinned to the top of the viewport,
+            // which is the nearest place it can still be seen.
+            self.cur_row = abs_row.saturating_sub(split);
+            self.cur_col = col.min(new_cols.saturating_sub(1));
+        }
         self.cur_row = self.cur_row.min(self.rows.saturating_sub(1));
         self.trim_scrollback();
     }
@@ -2487,6 +2534,67 @@ mod resize_duplication_tests {
 
         assert!(after.len() <= before.len() + 1,
                 "lines grew from {} to {} across a round trip", before.len(), after.len());
+    }
+
+    /// The cursor still points at the cell it was on after a width change.
+    ///
+    /// This is what a shell depends on. On SIGWINCH it redraws its prompt and
+    /// whatever is typed, as `\r`, the prompt, and often an erase — all
+    /// relative to where the cursor is. Reflow re-wraps the content, so the
+    /// cursor's *row* changes even though its logical position has not; if it
+    /// is left where it was, the redraw lands on a different line and the
+    /// reflowed original stays visible. That is duplicated prompts after a
+    /// resize.
+    ///
+    /// `reflow` only clamps `cur_row` into range. It does not follow the
+    /// cursor, which is what this measures: the character under the cursor
+    /// before the resize is the character under it afterwards.
+    #[test]
+    fn a_width_change_keeps_the_cursor_on_its_own_cell() {
+        let mut g = Grid::with_size(6, 20);
+        // Two logical lines, the first long enough to wrap at 20 columns and
+        // to re-wrap differently at 12 — so the cursor's row must move.
+        g.process("abcdefghijklmnopqrstuvwxyz0123456789
+");
+        g.process("$ typed");
+
+        // What the cursor's position means, rather than which row number it
+        // has: the text of its own logical line up to the cursor. A re-wrap
+        // changes which row the cursor is on and what else shares that row —
+        // both legitimately — so comparing row contents is comparing the
+        // wrong thing. This is what a shell's redraw depends on.
+        let typed_so_far = |g: &Grid| -> String {
+            let mut rows: Vec<usize> = vec![g.cur_row.min(g.viewport.len().saturating_sub(1))];
+            // Walk back over continuation rows to the start of the line.
+            while let Some(&first) = rows.first() {
+                if first > 0 && g.wrapped.get(first).copied().unwrap_or(false) {
+                    rows.insert(0, first - 1);
+                } else {
+                    break;
+                }
+            }
+            let mut text = String::new();
+            for (i, &row) in rows.iter().enumerate() {
+                let upto = if i + 1 == rows.len() { g.cur_col } else { g.cols };
+                for cell in g.viewport[row].iter().take(upto) {
+                    text.push(cell.ch);
+                }
+            }
+            text
+        };
+
+        let before = typed_so_far(&g);
+        g.resize(6, 12);
+        let after = typed_so_far(&g);
+
+        assert_eq!(
+            after.trim_start(),
+            before.trim_start(),
+            "the cursor left its place in the text: before the resize the line read \
+             {before:?} up to the cursor, afterwards {after:?}. A shell redrawing on \
+             SIGWINCH writes relative to the cursor, so this is a prompt drawn in the \
+             wrong place with the original still on screen."
+        );
     }
 }
 

@@ -414,6 +414,31 @@ declare_class!(
             let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
             let paths = file_urls_from_pasteboard(&pb);
             if paths.is_empty() {
+                // Refusing here means the window never becomes a drop target:
+                // no hover, no drop, no event, nothing for the application to
+                // report. That is the whole of "the drag did nothing", and it
+                // is why this says what was on the pasteboard instead.
+                //
+                // The case this was hit by: dragging the floating thumbnail
+                // straight after Cmd+Shift+4 works sometimes and not others.
+                // A file that has not been written yet cannot be offered as a
+                // file URL, so the expectation is a promise type here
+                // (`com.apple.pasteboard.promised-file-url`) rather than the
+                // two real-file types read above — which would explain the
+                // dependence on how quickly the thumbnail is dragged.
+                //
+                // Printed rather than assumed, because confirming it needs a
+                // live drag and this is the only place that can see it.
+                if let Some(types) = unsafe { pb.types() } {
+                    let names: Vec<String> =
+                        types.into_iter().map(|t| t.to_string()).collect();
+                    eprintln!(
+                        "winit: drag refused, no file URL on the pasteboard. Types offered: {}",
+                        names.join(", ")
+                    );
+                } else {
+                    eprintln!("winit: drag refused, pasteboard offered no types at all");
+                }
                 return false.into();
             }
 

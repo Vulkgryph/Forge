@@ -21,7 +21,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,13 +37,14 @@ const MID_FLIGHT: &str = "stop what you are doing, the loader is in src/boot.rs"
 /// recognised as the subagent's rather than the parent's.
 const SUBAGENT_TASK: &str = "read every test file and report the slowest";
 
+/// Tool-call rounds the subagent does before answering. Each is a turn
+/// boundary; several, so one is certain to fall after the test's message.
+const SUBAGENT_ROUNDS: usize = 6;
+
 
 struct Provider {
     /// Every request, tagged with who it came from.
     requests: Mutex<Vec<(Who, Value)>>,
-    /// Held shut until a test lets go, so the delegation is still outstanding
-    /// while the message under test is sent.
-    release_subagent: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -81,7 +81,6 @@ fn start_provider() -> (Arc<Provider>, u16) {
     let port = listener.local_addr().unwrap().port();
     let state = Arc::new(Provider {
         requests: Mutex::new(Vec::new()),
-        release_subagent: AtomicBool::new(false),
     });
     let served = Arc::clone(&state);
     thread::spawn(move || {
@@ -179,6 +178,7 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
                 return end_stream(&mut stream);
             }
             let body = json!({
+                "id": "fixture",
                 "choices": [{
                     "index": 0,
                     "message": { "role": "assistant", "tool_calls": [call] },
@@ -199,6 +199,7 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
                 return end_stream(&mut stream);
             }
             let body = json!({
+                "id": "fixture",
                 "choices": [{
                     "index": 0,
                     "message": { "role": "assistant", "content": said },
@@ -209,17 +210,34 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
             .to_string();
             respond(&mut stream, body.as_bytes(), "application/json")
         }
-        // Held open, so the delegation is genuinely outstanding when the test
-        // sends its message. The subagent is not asked to do anything else:
-        // an attempt to give it a second turn boundary by handing it a tool
-        // call went nowhere — it returns "completed after 0 turns" instead of
-        // acting on one — and that is recorded in the test rather than worked
-        // around here.
+        // Rounds of tool calls, each one a turn boundary.
+        //
+        // A relayed message is drained at a boundary (`subagent.rs:236`), so
+        // without one nothing delivered to the subagent could appear in what
+        // it asks next — and the negative assertion below would pass whether
+        // the message was delivered or dropped. The rounds also keep the
+        // delegation outstanding, which is what the test needs; holding the
+        // subagent inside this handler did that too, and guaranteed it never
+        // reached a boundary.
+        //
+        // This only works because the response carries an `id`. ChatResponse
+        // requires one, and without it the parse failed, the error matched
+        // neither the refusal nor the size patterns, and the subagent broke
+        // out of its loop reporting "completed after 0 turns" — which read as
+        // a defect in the tool path and was this fixture.
+        Who::Subagent if seen_before < SUBAGENT_ROUNDS => {
+            thread::sleep(Duration::from_millis(150));
+            let body = json!({
+                "id": "fixture",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "tool_calls": [{
+                    "id": format!("sub_call_{seen_before}"), "type": "function",
+                    "function": { "name": "list_directory", "arguments": "{\"path\":\".\"}" }
+                }] }, "finish_reason": "tool_calls" }]
+            })
+            .to_string();
+            respond(&mut stream, body.as_bytes(), "application/json")
+        }
         Who::Subagent => {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !state.release_subagent.load(Ordering::Relaxed) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(25));
-            }
             let said = "the slowest is tests/big.rs";
             if streaming {
                 begin_stream(&mut stream)?;
@@ -228,11 +246,9 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
                 return end_stream(&mut stream);
             }
             let body = json!({
-                "choices": [{
-                    "index": 0,
-                    "message": { "role": "assistant", "content": said },
-                    "finish_reason": "stop"
-                }]
+                "id": "fixture",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": said },
+                              "finish_reason": "stop" }]
             })
             .to_string();
             respond(&mut stream, body.as_bytes(), "application/json")
@@ -473,26 +489,32 @@ fn a_message_sent_during_a_delegation_reaches_the_parent_and_not_the_subagent() 
         "the parent was never told: {parent_saw}"
     );
 
-    // What this does NOT assert, and why: that the subagent's own conversation
-    // lacks the message. A relay is drained at the subagent's next turn
-    // boundary (`subagent.rs:236`), and the subagent here never reaches one —
-    // it makes one request, is handed a tool call, and returns "completed
-    // after 0 turns", so as far as it was concerned `tool_calls` arrived
-    // empty or absent. Until that is understood an assertion on its
-    // conversation would pass whether a message was delivered or dropped,
-    // which was confirmed by restoring the broadcast and watching such an
-    // assertion still pass. The routing decision is covered by unit tests in
-    // `core.rs`, and what a subagent does with what arrives by
-    // `drain_relayed_messages`.
+    // 5. And the subagent was not told. The reported fault.
     //
-    // That the subagent tool-call path has no integration coverage at all is
-    // its own problem, recorded rather than worked around here.
-
-    // 5. And nothing announced a relay to all of them, which is what the old
-    //    behaviour did and said out loud.
+    //    Only meaningful once the subagent has passed a turn boundary after
+    //    the message, because that is where a relay is drained — so that is
+    //    waited for rather than assumed.
+    let rounds_at_send = provider.count(Who::Subagent);
     assert!(
-        !agent.transcript().contains("Relayed to"),
-        "the message was broadcast to the subagents"
+        until(|| provider.count(Who::Subagent) >= rounds_at_send + 2),
+        "the subagent did not pass a turn boundary after the message (it made {} \
+         request(s)), so this could not tell a delivered message from a dropped one",
+        provider.count(Who::Subagent)
+    );
+    let subagent_saw = provider.conversation(Who::Subagent);
+    assert!(
+        !subagent_saw.contains("src/boot.rs"),
+        "the subagent was sent a message meant for the parent"
+    );
+
+    // 6. And the parent's answer actually came back, rather than the request
+    //    merely being made. These are not the same: the reply is a plain
+    //    completion, and a fixture whose completion did not parse produced
+    //    the request and no answer at all.
+    assert!(
+        agent.transcript().contains("Understood"),
+        "the parent never answered while the delegation was outstanding:\n{}",
+        agent.transcript()
     );
 
     let _ = agent.wait_for_any(&["done", "error", "cancelled"]);
@@ -540,7 +562,6 @@ fn an_addressed_message_goes_to_that_subagent_and_not_to_the_parent() {
     let parent_during = provider.count(Who::Parent);
     let transcript = agent.transcript();
 
-    provider.release_subagent.store(true, Ordering::Relaxed);
     let _ = agent.wait_for_any(&["done", "error", "cancelled"]);
     agent.stop();
     let _ = std::fs::remove_dir_all(&home);

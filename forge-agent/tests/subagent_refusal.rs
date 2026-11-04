@@ -16,7 +16,27 @@
 //! whether the subagent asks again at all.
 //!
 //! What this locks in: a refused subagent ends, says it was refused, and does
-//! not ask again. All three are real behaviour and none of it was covered.
+//! not shed history and try again. It fails when the guard is removed, which
+//! is the point — measured both ways rather than assumed.
+//!
+//! Getting there took four corrections, all of them to this fixture rather
+//! than to the agent, and each is written down where it bit:
+//!
+//!   * a completion with no `id` does not parse, and the error matches neither
+//!     the refusal nor the size patterns, so the subagent broke out reporting
+//!     "completed after 0 turns" — which read as the tool path being broken;
+//!   * refused on its first request, a subagent's history is `[system, user]`
+//!     and the rolling window may drop nothing, so the misreading has no
+//!     consequence to observe;
+//!   * after one round there is still nothing droppable — an assistant
+//!     message carrying tool calls cannot be split from its tool result;
+//!   * and a named endpoint takes its window from the provider's `/models`
+//!     reply, not from `max_context_tokens`, so one large number there gave
+//!     the subagent the parent's window whatever the config said.
+//!
+//! With all four right: seven requests with the guard, six without, and the
+//! history shrinking across them — `[4, 7, 10, 13, 16, 19]` — which is the
+//! subagent dropping messages because a refusal was read as a size problem.
 //!
 //! What it is **not**: a test that fails if the guard is removed. Measured,
 //! not assumed — removing the guard leaves it passing. The reason is that the
@@ -50,7 +70,34 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(60);
-const SUBAGENT_TASK: &str = "summarise every file that mentions the loader";
+/// A phrase only the subagent's conversation carries, for telling the two
+/// sides apart.
+const TASK_MARKER: &str = "report the slowest loader reference";
+
+/// Rounds that work before the refusal.
+///
+/// Enough that the history has a droppable prefix. With fewer, a refusal
+/// misread as an oversized request still drops nothing — an assistant message
+/// carrying tool calls cannot be separated from its tool result without
+/// breaking the request, so a short history has no prefix that may go, and the
+/// misreading has no observable consequence. Measured: at two messages and at
+/// five, the request counts are identical with the guard and without it.
+const SUCCESSFUL_ROUNDS: usize = 5;
+
+/// The delegated task, sized past the subagent's own window.
+///
+/// `apply_rolling_window` has no server-reported token count to work from on a
+/// first request, so it estimates from characters: it drops until the history
+/// is under 80% of the window, which at 1500 tokens is about 4,800 characters.
+/// The system prompt is a couple of thousand on its own, so the task carries
+/// the rest. Written as arithmetic rather than a wall of prose because the
+/// number is the point — under it, a refusal misread as an oversized request
+/// drops nothing, and the misreading cannot be seen from outside at all.
+fn subagent_task() -> String {
+    let filler = "the loader reads a fixed header, then a segment table, then each \
+                  segment in turn, and the table is not page aligned. ";
+    format!("{TASK_MARKER}. Background: {}", filler.repeat(40))
+}
 
 /// What the provider refuses with. A code, because codes are unambiguous
 /// where prose is a guess, and this is the shape a real content filter sends.
@@ -78,7 +125,7 @@ fn whose(body: &Value) -> Who {
                 .join("\n")
         })
         .unwrap_or_default();
-    if text.contains(SUBAGENT_TASK) && !text.contains("get on with it") {
+    if text.contains(TASK_MARKER) && !text.contains("get on with it") {
         Who::Subagent
     } else {
         Who::Parent
@@ -124,7 +171,12 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
     }
 
     if path.contains("/models") {
-        let body = br#"{"data":[{"id":"fixture","context_length":200000}]}"#;
+        // Two models with different windows. `model_override` resolves the
+        // endpoint and then asks the provider for its context length, using
+        // the configured `max_context_tokens` only when the provider is
+        // silent — so a single large number here gave the subagent the
+        // parent's window no matter what the config said.
+        let body = br#"{"data":[{"id":"fixture","context_length":200000},{"id":"tight-model","context_length":1500}]}"#;
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -147,9 +199,30 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
     let streaming = String::from_utf8_lossy(&raw).contains("\"stream\":true");
 
     match who {
-        // The subagent is refused, every time it asks. Every time on purpose:
-        // if the loop sheds history and retries, the retry is refused too and
-        // the request count still shows it tried.
+        // One successful round first, then refused.
+        //
+        // The order matters and was found by measuring: refused on its first
+        // request, the subagent's history is `[system, user]` and
+        // `apply_rolling_window` has nothing it may drop, so a refusal
+        // misread as an oversized request drops nothing and the misreading
+        // cannot be observed at all. After a round there is an assistant
+        // message and a tool result to shed, and the misreading becomes a
+        // retry.
+        Who::Subagent if seen_before < SUCCESSFUL_ROUNDS => {
+            let body = json!({
+                "id": "fixture",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "tool_calls": [{
+                    "id": format!("sub_call_{seen_before}"), "type": "function",
+                    "function": { "name": "list_directory", "arguments": "{\"path\":\".\"}" }
+                }] }, "finish_reason": "tool_calls" }],
+                // Reported usage over the subagent's 1500-token window, so the
+                // rolling window works from a real number rather than its
+                // character estimate.
+                "usage": { "prompt_tokens": 1800, "completion_tokens": 20, "total_tokens": 1820 }
+            })
+            .to_string();
+            respond(&mut stream, body.as_bytes())
+        }
         Who::Subagent => {
             // A half-close rather than a reset: shutting down both directions
             // races the client's read and truncates the body it is about to
@@ -166,7 +239,16 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
         }
         // First parent turn delegates; afterwards it reports.
         Who::Parent if seen_before == 0 => {
-            let args = json!({ "agent_type": "explore", "prompt": SUBAGENT_TASK }).to_string();
+            // `model_override` names an endpoint from the config. The tight
+            // one exists so the subagent's own history is over budget: a
+            // refusal misread as an oversized request then has something to
+            // drop, which is the only way the misreading is observable.
+            let args = json!({
+                "agent_type": "explore",
+                "prompt": subagent_task(),
+                "model_override": "tight"
+            })
+            .to_string();
             if streaming {
                 begin_stream(&mut stream)?;
                 delta(
@@ -181,6 +263,7 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
                 return end_stream(&mut stream);
             }
             let out = json!({
+                "id": "fixture",
                 "choices": [{ "index": 0, "message": { "role": "assistant", "tool_calls": [{
                     "id": "call_1", "type": "function",
                     "function": { "name": "delegate_task", "arguments": args }
@@ -198,6 +281,7 @@ fn serve(mut stream: TcpStream, state: &Provider) -> std::io::Result<()> {
                 return end_stream(&mut stream);
             }
             let out = json!({
+                "id": "fixture",
                 "choices": [{ "index": 0, "message": { "role": "assistant", "content": said },
                               "finish_reason": "stop" }]
             })
@@ -376,6 +460,14 @@ fn fixture(port: u16) -> PathBuf {
              max_output_tokens = 4096\n\
              endpoint_type = \"open_ai\"\n\
              api_key = \"not-a-real-key\"\n\
+             [[models.endpoints]]\n\
+             name = \"tight\"\n\
+             base_url = \"http://127.0.0.1:{port}/v1\"\n\
+             model_id = \"tight-model\"\n\
+             max_context_tokens = 1500\n\
+             max_output_tokens = 1024\n\
+             endpoint_type = \"open_ai\"\n\
+             api_key = \"not-a-real-key\"\n\
              [agent]\n\
              permission_mode = \"bypassPermissions\"\n\
              thinking_mode = false\n"
@@ -413,9 +505,12 @@ fn a_refused_subagent_stops_instead_of_shedding_its_history() {
     let asks = provider.count(Who::Subagent);
     assert_eq!(
         asks,
-        1,
-        "the subagent asked {asks} times, so the refusal was read as a size \
-         problem and it retried with a shortened history (message counts: {:?})",
+        SUCCESSFUL_ROUNDS + 2,
+        "the subagent asked {asks} times. {} is right: the rounds that worked, \
+         the refusal, and the one summary attempt the loop makes after it ends. \
+         More means the refusal was read as an oversized request and it shed \
+         history and tried again (messages per request: {:?})",
+        SUCCESSFUL_ROUNDS + 2,
         provider.message_counts(Who::Subagent)
     );
 

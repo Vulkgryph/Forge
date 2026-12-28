@@ -37,3 +37,7 @@ Screenshot*.png
 node_modules/
 .venv/
 __pycache__/
+
+# bastion builds (scripts/bastion/build.sh)
+/target-bastion
+/target-bastion-control

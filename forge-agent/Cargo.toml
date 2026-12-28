@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "fs", "io-util", "io-std", "sync"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "process", "fs", "io-util", "io-std", "sync"] }
 
 # HTTP client
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -76,6 +76,19 @@ urlencoding = "2"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["term", "process", "fs"] }
 libc = "0.2"
+
+[features]
+# The multi-thread runtime is a default feature rather than a hard tokio
+# feature so that a `bastion` build can leave it out entirely: cargo features
+# are additive, and `bastion` cannot remove what the base dependency enables.
+default = ["multi-thread"]
+multi-thread = ["tokio/rt-multi-thread"]
+# Single-threaded build for Bastion OS, whose compat layer has no threads yet
+# (no clone CLONE_THREAD / futex). current_thread runtime, thread-free stdio
+# and DNS (src/bastion_io.rs), blocking-pool tools run inline or refused.
+# Build it without the default runtime:
+#   cargo build -p forge-agent --no-default-features --features bastion
+bastion = []
 
 [[bin]]
 name = "forge-agent"

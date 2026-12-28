@@ -1063,7 +1063,10 @@ pub async fn run_headless(
     init_info: HeadlessInit,
     mut app_config: crate::config::AppConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "bastion"))]
     let mut stdout = tokio::io::stdout();
+    #[cfg(feature = "bastion")]
+    let mut stdout = crate::bastion_io::stdout();
 
     for msg in opening_messages(init_info) {
         let json = serde_json::to_string(&msg)?;
@@ -1098,7 +1101,10 @@ pub async fn run_headless(
     }
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Incoming>();
     tokio::spawn(async move {
+        #[cfg(not(feature = "bastion"))]
         let mut reader = BufReader::new(tokio::io::stdin());
+        #[cfg(feature = "bastion")]
+        let mut reader = BufReader::new(crate::bastion_io::stdin());
         let mut line_buf = String::new();
         loop {
             line_buf.clear();
@@ -1234,6 +1240,17 @@ pub async fn run_headless(
                         stdout.write_all(json.as_bytes()).await?;
                         stdout.write_all(b"\n").await?;
                         stdout.flush().await?;
+                        // bastion: a scripted (--input-file) run is one-shot —
+                        // quit once the turn ends and the script is spent.
+                        #[cfg(feature = "bastion")]
+                        if crate::bastion_io::scripted()
+                            && matches!(ev, AgentEvent::Done | AgentEvent::TurnDiscarded)
+                            && crate::bastion_io::INPUT_EXHAUSTED
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            let _ = action_tx.send(UserAction::Quit);
+                            break;
+                        }
                     }
                     None => {
                         // Agent channel closed

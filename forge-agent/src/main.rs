@@ -10,10 +10,28 @@ use crate::agent::Agent;
 mod agent;
 mod api;
 mod auth;
+#[cfg(feature = "bastion")]
+mod bastion_io;
 mod config;
 mod headless;
 mod tools;
 mod workdir;
+
+/// Every reqwest client goes through here, so the `bastion` feature can swap
+/// in the inline DNS resolver and single-connection pool. reqwest's default
+/// resolver runs getaddrinfo on the blocking pool, which is a thread.
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    #[cfg(feature = "bastion")]
+    return crate::bastion_io::client_builder();
+    #[cfg(not(feature = "bastion"))]
+    return reqwest::Client::builder();
+}
+
+pub(crate) fn http_client() -> reqwest::Client {
+    http_client_builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Format an OAuth token-refresh failure into a clean multi-line message.
 /// The underlying error has already been distilled to "<message> (code: X)" by
@@ -98,11 +116,45 @@ struct Cli {
     /// of key at all. A tool that needs a key can make a key.
     #[arg(long, value_name = "PATH")]
     generate_bot_auth_key: Option<String>,
+
+    /// (bastion) Serve the headless input from this file instead of fd 0.
+    #[cfg(feature = "bastion")]
+    #[arg(long, value_name = "PATH")]
+    input_file: Option<String>,
 }
 
+#[cfg(not(feature = "bastion"))]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    forge_main().await
+}
+
+/// bastion: one thread, so a current_thread runtime. Bastion compat processes
+/// get a 2 MiB stack (Linux gives 8), so the large top-level future is kept on
+/// the heap, and a panic is surfaced on fd 2 in a form that fits the trace.
+#[cfg(feature = "bastion")]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    std::panic::set_hook(Box::new(|p| {
+        let loc = p
+            .location()
+            .map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()))
+            .unwrap_or_default();
+        let msg = p
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        bastion_io::mark(&format!("panic {} {}", loc, msg.chars().take(120).collect::<String>()));
+    }));
+    Box::pin(forge_main()).await
+}
+
+async fn forge_main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    #[cfg(feature = "bastion")]
+    bastion_io::set_input_file(cli.input_file.clone());
 
     if let Some(path) = &cli.generate_bot_auth_key {
         let path = std::path::PathBuf::from(path);
@@ -186,6 +238,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load configuration
     let mut app_config = config::AppConfig::load()?;
+
+    // bastion: the in-OS launcher may exec with no argv, so flags cannot be
+    // relied on; a bastion build is always headless.
+    #[cfg(feature = "bastion")]
+    let cli = Cli { headless: true, ..cli };
 
     if !cli.headless {
         eprintln!(
@@ -274,7 +331,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // OAuth access token, loaded here.
     let oauth_token = match endpoint.endpoint_type {
         config::EndpointType::ChatGptCodex => {
-            let http = reqwest::Client::new();
+            let http = crate::http_client();
             match auth::get_valid_chatgpt_token(&http).await {
                 Ok(t) => Some(t.access_token),
                 Err(e) => {
@@ -325,7 +382,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let codex_is_active = endpoint.endpoint_type == config::EndpointType::ChatGptCodex;
     if chatgpt_logged_in && (!app_config.agent.offline_mode || codex_is_active) {
         let (mut discovered, is_live) = if codex_is_active {
-            let http = reqwest::Client::new();
+            let http = crate::http_client();
             let _ = auth::get_valid_chatgpt_token(&http).await;
             auth::fetch_chatgpt_codex_models_with_provenance().await
         } else {

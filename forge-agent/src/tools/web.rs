@@ -25,7 +25,7 @@ const FORGE_USER_AGENT: &str = concat!(
 pub(crate) const HANDED_OVER: &str = "opened in a browser by the user and handed over";
 
 fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client_builder()
         .user_agent(FORGE_USER_AGENT)
         .timeout(std::time::Duration::from_secs(10))
         // Each hop resolved and judged before it is followed — see the same
@@ -42,7 +42,7 @@ fn build_http_client() -> reqwest::Client {
             }
         }))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| crate::http_client())
 }
 
 /// How much of a page to hand the summariser.

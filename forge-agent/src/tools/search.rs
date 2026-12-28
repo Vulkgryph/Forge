@@ -155,7 +155,7 @@ impl HttpFetcher {
         signer: Option<std::sync::Arc<crate::tools::botauth::Signer>>,
     ) -> Self {
         Self {
-            client: reqwest::Client::builder()
+            client: crate::http_client_builder()
                 .user_agent(USER_AGENT)
                 .timeout(std::time::Duration::from_secs(20))
                 // Followed by hand, in `fetch_conditional`. reqwest's redirect
@@ -424,6 +424,14 @@ pub async fn web_search(args: &serde_json::Value, index_path: std::path::PathBuf
     };
 
 
+    // bastion: the crawler blocks on the runtime handle from a blocking-pool
+    // thread, and a single-threaded build has neither. Refused, not hung.
+    #[cfg(feature = "bastion")]
+    {
+        let _ = (query_text, seeds, asked_for_sites, index_path);
+        anyhow::bail!("web search is unavailable in this build: it needs worker threads, and the bastion build has none");
+    }
+    #[allow(unreachable_code)]
     let handle = tokio::runtime::Handle::current();
     // The whole crawl-and-search runs off the runtime's worker threads,
     // because the fetcher blocks and blocking a worker starves everything

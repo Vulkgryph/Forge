@@ -1130,7 +1130,7 @@ impl Agent {
                     let new_model_id = endpoint.model_id.clone();
                     let config_max_ctx = endpoint.max_context_tokens;
 
-                    let http = reqwest::Client::new();
+                    let http = crate::http_client();
                     let auth_token = match endpoint.endpoint_type {
                         crate::config::EndpointType::ChatGptCodex => {
                             crate::auth::get_valid_chatgpt_token(&http)
@@ -1258,7 +1258,7 @@ impl Agent {
                         .find(|ep| ep.name == active_endpoint_name)
                         .cloned()
                     {
-                        let http = reqwest::Client::new();
+                        let http = crate::http_client();
                         let auth_token = match endpoint.endpoint_type {
                             crate::config::EndpointType::ChatGptCodex => {
                                 crate::auth::get_valid_chatgpt_token(&http)

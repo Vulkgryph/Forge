@@ -133,6 +133,12 @@ pub async fn search_documents(
     let index_path = index_path(&project_root);
     // Reading and tokenising thousands of files is blocking work, and doing it
     // on a runtime worker thread stalls every other task in the process.
+    //
+    // bastion: there is no blocking pool, so the work runs inline on the one
+    // runtime thread. Nothing else can run meanwhile — the cost of one thread.
+    #[cfg(feature = "bastion")]
+    return run(&query_text, &paths, &project_root, index_path);
+    #[cfg(not(feature = "bastion"))]
     tokio::task::spawn_blocking(move || run(&query_text, &paths, &project_root, index_path))
         .await
         .map_err(|e| anyhow::anyhow!("document search task failed: {e}"))?

@@ -195,6 +195,10 @@ async fn fetch_chatgpt_codex_models_inner(allow_network: bool) -> (Vec<ChatGptCo
 }
 
 async fn fetch_chatgpt_codex_models_from_cli() -> Option<Vec<ChatGptCodexModel>> {
+    // bastion: there is no codex CLI inside the OS, and no subprocesses yet.
+    #[cfg(feature = "bastion")]
+    return None;
+    #[allow(unreachable_code)]
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         tokio::process::Command::new("codex")
@@ -299,7 +303,15 @@ fn write_version_cache(filename: &str, version: &str) -> std::io::Result<()> {
 /// version string (stripped of `rust-` and leading `v` prefixes) or None on
 /// failure.
 async fn fetch_latest_github_release(repo: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
+    // bastion: the version probe is a second TLS session over a
+    // single-connection network backend, for a notice nobody in-OS can act on.
+    #[cfg(feature = "bastion")]
+    return {
+        let _ = repo;
+        None
+    };
+    #[allow(unreachable_code)]
+    let client = crate::http_client_builder()
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .ok()?;
@@ -468,7 +480,7 @@ async fn fetch_chatgpt_codex_models_from_backend() -> Option<Vec<ChatGptCodexMod
     // succeeded, which is why it came and went.
     let bearer = tokens.access_token.as_str();
 
-    let http = reqwest::Client::builder()
+    let http = crate::http_client_builder()
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .ok()?;
@@ -923,7 +935,7 @@ pub async fn login_chatgpt(interactive: bool) -> Result<()> {
     )
     .await?;
 
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let resp = http
         .post(format!("{}/oauth/token", CHATGPT_ISSUER))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -1181,7 +1193,10 @@ async fn accept_oauth_callback(
 async fn read_code_from_stdin(expected_state: Option<String>) -> Result<String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    #[cfg(not(feature = "bastion"))]
     let mut reader = BufReader::new(tokio::io::stdin());
+    #[cfg(feature = "bastion")]
+    let mut reader = BufReader::new(crate::bastion_io::stdin());
     let mut line = String::new();
 
     // Read lines until we get something usable. Empty lines (just Enter) are
@@ -1289,7 +1304,7 @@ pub struct XaiModel {
 /// network/parse failure — callers should treat that as "couldn't refresh
 /// right now" and leave existing config entries alone, not as "zero models".
 pub async fn fetch_xai_models(base_url: &str, api_key: &str) -> Option<Vec<XaiModel>> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client();
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(10),

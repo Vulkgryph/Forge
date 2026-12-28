@@ -65,6 +65,14 @@ pub async fn search_papers(args: &serde_json::Value, index_path: std::path::Path
         .context("Missing 'query' argument")?
         .to_string();
 
+    // bastion: the fetcher blocks on the runtime handle from a blocking-pool
+    // thread, and a single-threaded build has neither. Refused, not hung.
+    #[cfg(feature = "bastion")]
+    {
+        let _ = (query_text, index_path);
+        anyhow::bail!("literature search is unavailable in this build: it needs worker threads, and the bastion build has none");
+    }
+    #[allow(unreachable_code)]
     let handle = tokio::runtime::Handle::current();
     // The fetcher blocks on the runtime handle, which is only sound off a
     // worker thread — the same reason `web_search` does this.

@@ -360,7 +360,7 @@ impl ApiClient {
         // misconfigured endpoint could chain redirects to exfiltrate tokens.
         // We talk to known LLM APIs that don't legitimately need redirects,
         // but allow a small budget for benign rewrites (http→https, etc.).
-        let client = Client::builder()
+        let client = crate::http_client_builder()
             .timeout(Duration::from_secs(endpoint.request_timeout_secs))
             .redirect(reqwest::redirect::Policy::limited(3))
             .build()
@@ -1387,9 +1387,15 @@ impl ApiClient {
                 }
             };
 
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && auth_retry {
+            // bastion: never rotate the OAuth refresh token from inside the OS —
+            // rotating it invalidates the copies on the user's host machines.
+            // A 401 is reported as it came.
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                && auth_retry
+                && !cfg!(feature = "bastion")
+            {
                 auth_retry = false;
-                let http = reqwest::Client::new();
+                let http = crate::http_client();
                 match crate::auth::get_valid_chatgpt_token_force_refresh(&http).await {
                     Ok(tokens) => {
                         current = tokens.access_token;
@@ -1609,6 +1615,15 @@ impl ApiClient {
 
     /// Query the server's /models endpoint to detect the context window size.
     pub async fn fetch_context_length(&self, model_id: &str) -> Option<usize> {
+        // bastion: the in-OS TCP backend is single-connection, and this probe
+        // would race the turn's own request on a second one. The configured
+        // max_context_tokens stands instead.
+        #[cfg(feature = "bastion")]
+        {
+            let _ = model_id;
+            return None;
+        }
+        #[allow(unreachable_code)]
         match self.backend.as_ref() {
             Backend::Anthropic {
                 base_url,

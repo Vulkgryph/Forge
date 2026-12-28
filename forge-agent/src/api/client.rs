@@ -350,6 +350,41 @@ fn with_openai_auth(
     }
 }
 
+/// How long a model request may sit with nothing arriving. `None`: no limit
+/// beyond the endpoint's `request_timeout_secs`, which is how a default build
+/// has always behaved.
+fn stream_idle_limit() -> Option<Duration> {
+    #[cfg(feature = "bastion")]
+    return crate::bastion_io::stream_idle_limit();
+    #[cfg(not(feature = "bastion"))]
+    return None;
+}
+
+/// `fut`, abandoned if it has not finished within the idle limit. The `Err`
+/// carries the limit that was exceeded, for the message.
+async fn within_idle_limit<F: std::future::Future>(fut: F) -> Result<F::Output, Duration> {
+    match stream_idle_limit() {
+        Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| limit),
+        None => Ok(fut.await),
+    }
+}
+
+/// What a stalled model request reports.
+///
+/// Worded so the agent does not retry it — it matches none of the
+/// `is_retryable_network_error` markers and none of the context-overflow
+/// ones, which a test holds it to. A request that went silent once will most
+/// likely go silent again, and ten automatic attempts at two minutes each is
+/// the hang this exists to end, only longer. The turn ends instead, and the
+/// user decides.
+pub(crate) fn stalled_request_message(limit: Duration, waiting_for: &str) -> String {
+    format!(
+        "The model sent nothing for {}s while Forge waited for {waiting_for}, so the \
+         request was abandoned and the turn ended. Send the message again to retry.",
+        limit.as_secs()
+    )
+}
+
 impl ApiClient {
     /// Build an ApiClient from a config endpoint + optional auth token.
     /// `auth_token` carries the ChatGPT Codex subscription access token; Anthropic
@@ -731,9 +766,13 @@ impl ApiClient {
         if let Some(sid) = &self.forge_session_id {
             req = req.header("x-forge-session", sid.as_str());
         }
-        let response = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let response = match within_idle_limit(req.send()).await {
+            Err(limit) => {
+                let _ = tx.send(StreamEvent::Error(stalled_request_message(limit, "a response")));
+                return;
+            }
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 let _ = tx.send(StreamEvent::Error(format!("Network error: {}", e)));
                 return;
             }
@@ -782,7 +821,17 @@ impl ApiClient {
 
         loop {
             line.clear();
-            match reader.read_line(&mut line).await {
+            let read = match within_idle_limit(reader.read_line(&mut line)).await {
+                Ok(read) => read,
+                Err(limit) => {
+                    let _ = tx.send(StreamEvent::Error(stalled_request_message(
+                        limit,
+                        "the rest of the stream",
+                    )));
+                    return;
+                }
+            };
+            match read {
                 Ok(0) => break,
                 Err(e) => {
                     let _ = tx.send(StreamEvent::Error(format!(
@@ -1075,9 +1124,13 @@ impl ApiClient {
                 .header("accept-encoding", "identity")
                 .header("x-api-key", auth_token);
 
-            let resp = match req.json(&body).send().await {
-                Ok(r) => r,
-                Err(e) => {
+            let resp = match within_idle_limit(req.json(&body).send()).await {
+                Err(limit) => {
+                    let _ = tx.send(StreamEvent::Error(stalled_request_message(limit, "a response")));
+                    return;
+                }
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     let _ = tx.send(StreamEvent::Error(format!("Network error: {}", e)));
                     return;
                 }
@@ -1116,7 +1169,17 @@ impl ApiClient {
 
         loop {
             line.clear();
-            match reader.read_line(&mut line).await {
+            let read = match within_idle_limit(reader.read_line(&mut line)).await {
+                Ok(read) => read,
+                Err(limit) => {
+                    let _ = tx.send(StreamEvent::Error(stalled_request_message(
+                        limit,
+                        "the rest of the stream",
+                    )));
+                    return;
+                }
+            };
+            match read {
                 Ok(0) => break,
                 Err(e) => {
                     let _ = tx.send(StreamEvent::Error(format!(
@@ -1376,12 +1439,21 @@ impl ApiClient {
         let mut server_retries: u8 = 3; // retry transient 5xx errors up to 3 times
 
         let response = loop {
-            let resp = match self
-                .responses_request(base_url, &current, account.as_deref(), &body, true)
-                .await
+            let resp = match within_idle_limit(self.responses_request(
+                base_url,
+                &current,
+                account.as_deref(),
+                &body,
+                true,
+            ))
+            .await
             {
-                Ok(r) => r,
-                Err(e) => {
+                Err(limit) => {
+                    let _ = tx.send(StreamEvent::Error(stalled_request_message(limit, "a response")));
+                    return;
+                }
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     let _ = tx.send(StreamEvent::Error(format!("Network error: {}", e)));
                     return;
                 }
@@ -1472,7 +1544,17 @@ impl ApiClient {
 
         loop {
             line.clear();
-            match reader.read_line(&mut line).await {
+            let read = match within_idle_limit(reader.read_line(&mut line)).await {
+                Ok(read) => read,
+                Err(limit) => {
+                    let _ = tx.send(StreamEvent::Error(stalled_request_message(
+                        limit,
+                        "the rest of the stream",
+                    )));
+                    return;
+                }
+            };
+            match read {
                 Ok(0) => break,
                 Err(e) => {
                     let _ = tx.send(StreamEvent::Error(format!(

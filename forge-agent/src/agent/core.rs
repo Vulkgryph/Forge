@@ -707,6 +707,17 @@ pub struct Agent {
     /// Anything parked here is drained by the main loop, which is the only
     /// place that knows how to handle every action.
     deferred_actions: VecDeque<UserAction>,
+    /// Whether the turn now running has told the client it is over.
+    ///
+    /// A client holds a turn open (busy, input latched) until it sees `done`,
+    /// `cancelled` or `turn_discarded`, and nothing else releases it. Most
+    /// ways out of `process_turn` sent one; the general API-error path, a
+    /// usage limit, an empty response and a `?` out of a tool did not, so an
+    /// error on a turn that had already produced something left the client
+    /// waiting for an end that never came. Set by [`Agent::end_turn`] and read
+    /// by [`Agent::release_turn`], which sends `done` for any path that left
+    /// without one.
+    turn_ended: bool,
     /// Browser handoff requests raised during this turn: id → url.
     ///
     /// Turn-scoped on purpose. A refused page is offered to whoever is
@@ -802,6 +813,7 @@ impl Agent {
             consecutive_shell_runs: 0,
             queued_user_messages: VecDeque::new(),
             deferred_actions: VecDeque::new(),
+            turn_ended: false,
             pending_browser: std::collections::HashMap::new(),
             rewind_checkpoints: Vec::new(),
             touched_worktree_roots: Vec::new(),
@@ -929,6 +941,7 @@ impl Agent {
             consecutive_shell_runs: 0,
             queued_user_messages: VecDeque::new(),
             deferred_actions: VecDeque::new(),
+            turn_ended: false,
             pending_browser: std::collections::HashMap::new(),
             rewind_checkpoints,
             touched_worktree_roots: Vec::new(),
@@ -1013,6 +1026,7 @@ impl Agent {
                             .to_string(),
                     ));
                     let _ = self.log.log_run_state(RunState::Running);
+                    self.turn_ended = false;
                     let result = self.process_turn().await;
                     let _ = self.log.log_run_state(RunState::WaitingUser);
                     if let Err(e) = result {
@@ -1020,7 +1034,9 @@ impl Agent {
                             .event_tx
                             .send(AgentEvent::Error(format!("Could not continue: {e}")));
                     }
-                    let _ = self.event_tx.send(AgentEvent::Done);
+                    // Not unconditional: a turn that finished normally has
+                    // already said `done`, and this used to say it twice.
+                    self.release_turn(None);
                 }
                 UserAction::BgDone {
                     id,
@@ -1054,6 +1070,7 @@ impl Agent {
                     let turn_id = uuid::Uuid::new_v4().to_string();
                     let turn_preview = preview_text(&notification);
                     self.ensure_git_repo_and_notify();
+                    self.turn_ended = false;
                     let turn_result = self.process_turn().await;
                     if let Err(e) = self.create_rewind_snapshot(turn_id, turn_preview) {
                         let _ = self.event_tx.send(AgentEvent::Error(format!(
@@ -1062,6 +1079,7 @@ impl Agent {
                         )));
                     }
                     let _ = self.log.log_run_state(RunState::WaitingUser);
+                    self.release_turn(turn_result.as_ref().err());
                     turn_result?;
                 }
                 UserAction::UpdateContextWindow(tokens) => {
@@ -1335,6 +1353,7 @@ impl Agent {
                     let turn_id = uuid::Uuid::new_v4().to_string();
                     let turn_preview = preview_text(&notice);
                     self.ensure_git_repo_and_notify();
+                    self.turn_ended = false;
                     let turn_result = self.process_turn().await;
                     if let Err(e) = self.create_rewind_snapshot(turn_id, turn_preview) {
                         let _ = self.event_tx.send(AgentEvent::Error(format!(
@@ -1343,6 +1362,7 @@ impl Agent {
                         )));
                     }
                     let _ = self.log.log_run_state(RunState::WaitingUser);
+                    self.release_turn(turn_result.as_ref().err());
                     turn_result?;
                 }
                 UserAction::BrowserDeclined { request_id, reason } => {
@@ -1472,6 +1492,7 @@ impl Agent {
 
         let _ = self.log.log_run_state(RunState::Running);
         self.ensure_git_repo_and_notify();
+        self.turn_ended = false;
         let turn_result = self.process_turn().await;
         if self.history.len() <= pre_turn_history_len + 1 {
             self.history.truncate(pre_turn_history_len);
@@ -1483,7 +1504,10 @@ impl Agent {
             } else {
                 self.update_meta();
             }
-            let _ = self.event_tx.send(AgentEvent::TurnDiscarded);
+            // A terminator in its own right: clients end the turn on it. It
+            // is what a turn that failed before producing anything has always
+            // ended with, so `release_turn` below has nothing left to send.
+            self.end_turn(AgentEvent::TurnDiscarded);
         } else if let Err(e) = self.create_rewind_snapshot(turn_id, turn_preview) {
             let _ = self.event_tx.send(AgentEvent::Error(format!(
                 "Failed to create revert snapshot: {}",
@@ -1491,7 +1515,34 @@ impl Agent {
             )));
         }
         let _ = self.log.log_run_state(RunState::WaitingUser);
+        self.release_turn(turn_result.as_ref().err());
         turn_result
+    }
+
+    /// Send a turn terminator — `Done`, `Cancelled` or `TurnDiscarded` — and
+    /// note that it went, so [`Agent::release_turn`] does not send another.
+    fn end_turn(&mut self, terminator: AgentEvent) {
+        self.turn_ended = true;
+        let _ = self.event_tx.send(terminator);
+    }
+
+    /// Make sure the client has been told the turn is over.
+    ///
+    /// Called once a turn has run, after everything it reports. Every path out
+    /// of `process_turn` that already ended the turn is left alone; any other —
+    /// an `Error` and `return`, or an `Err` out of a `?` — gets a `Done` after
+    /// whatever it said, so the client sees `error` then `done`: the error
+    /// stays on screen and the turn is released. An `Err` is reported first,
+    /// because nothing else shows it to the client. It is still returned to
+    /// the caller afterwards, as it was.
+    fn release_turn(&mut self, failure: Option<&anyhow::Error>) {
+        if self.turn_ended {
+            return;
+        }
+        if let Some(e) = failure {
+            let _ = self.event_tx.send(AgentEvent::Error(format!("Turn failed: {e:#}")));
+        }
+        self.end_turn(AgentEvent::Done);
     }
 
     /// Re-read the notes and put them back on the system message.
@@ -1543,7 +1594,7 @@ impl Agent {
         loop {
             // Check for cancellation at safe boundary
             if self.check_cancelled_or_queue() {
-                let _ = self.event_tx.send(AgentEvent::Cancelled);
+                self.end_turn(AgentEvent::Cancelled);
                 return Ok(());
             }
 
@@ -1722,7 +1773,7 @@ impl Agent {
                     let _ = self.log.log_message(&partial);
                     self.history.push(partial);
                 }
-                let _ = self.event_tx.send(AgentEvent::Cancelled);
+                self.end_turn(AgentEvent::Cancelled);
                 return Ok(());
             }
 
@@ -1783,7 +1834,7 @@ impl Agent {
                         "Blocked by the provider ({code}) — not retried. {e}"
                     )));
                     self.withdraw_refused_pages("the provider refused the request");
-                    let _ = self.event_tx.send(AgentEvent::Done);
+                    self.end_turn(AgentEvent::Done);
                     return Ok(());
                 }
 
@@ -1938,7 +1989,7 @@ impl Agent {
                     let _ = self.log.log_message(&choice.message);
                     self.history.push(choice.message.clone());
                     self.withdraw_refused_pages("the turn ended");
-                let _ = self.event_tx.send(AgentEvent::Done);
+                self.end_turn(AgentEvent::Done);
                     return Ok(());
                 }
 
@@ -1967,7 +2018,7 @@ impl Agent {
                             Message::tool_result(&tc.id, &tc.function.name, "Cancelled by user");
                         let _ = self.log.log_message(&cancel_msg);
                         self.history.push(cancel_msg);
-                        let _ = self.event_tx.send(AgentEvent::Cancelled);
+                        self.end_turn(AgentEvent::Cancelled);
                         return Ok(());
                     }
 
@@ -2027,7 +2078,7 @@ impl Agent {
                             tc.function.name, consecutive_count
                         )));
                         self.withdraw_refused_pages("the turn ended");
-                        let _ = self.event_tx.send(AgentEvent::Done);
+                        self.end_turn(AgentEvent::Done);
                         return Ok(());
                     }
 
@@ -2633,7 +2684,7 @@ impl Agent {
                 }
 
                 self.withdraw_refused_pages("the turn ended");
-                let _ = self.event_tx.send(AgentEvent::Done);
+                self.end_turn(AgentEvent::Done);
                 return Ok(());
             }
         }
@@ -2659,7 +2710,7 @@ impl Agent {
                     match action {
                         Some(UserAction::SendMessage(msg)) => self.queue_user_message(msg),
                         Some(UserAction::CancelRun) | Some(UserAction::Quit) => {
-                            let _ = self.event_tx.send(AgentEvent::Cancelled);
+                            self.end_turn(AgentEvent::Cancelled);
                             return false;
                         }
                         // Parked for the main loop rather than dropped —
@@ -3770,7 +3821,7 @@ impl Agent {
                     }
                     Some(UserAction::CancelRun) => {
                         let result = "Cancelled by user".to_string();
-                        let _ = self.event_tx.send(AgentEvent::Cancelled);
+                        self.end_turn(AgentEvent::Cancelled);
                         let _ = self.log.log_run_state(RunState::WaitingUser);
                         return Ok(result);
                     }
@@ -3896,7 +3947,7 @@ impl Agent {
         }
         if interrupted {
             let elapsed = started.elapsed().as_secs();
-            let _ = self.event_tx.send(AgentEvent::Cancelled);
+            self.end_turn(AgentEvent::Cancelled);
             return Ok(format!(
                 "CANCELLED: {} was stopped by the user after {}s, part-way through. \
                  Whatever it had already done is done — a file it was writing may be \
@@ -4467,7 +4518,7 @@ impl Agent {
         }
 
         if cancelled {
-            let _ = self.event_tx.send(AgentEvent::Cancelled);
+            self.end_turn(AgentEvent::Cancelled);
             let mut result = format!("$ {}\nKilled by user\n", command);
             if !output_buf.is_empty() {
                 let truncated: String = output_buf.chars().take(4000).collect();
@@ -6402,6 +6453,30 @@ mod tests {
                           "API error (503 Service Unavailable): overloaded"] {
             assert!(is_retryable_network_error(transient), "{transient}");
         }
+    }
+
+    /// A stalled request ends the turn; it is not retried and not mistaken
+    /// for an oversized one. Retrying a silence ten times is the hang the
+    /// idle limit exists to end, and the context-overflow arm would trim the
+    /// conversation for a fault that has nothing to do with its size.
+    #[test]
+    fn a_stalled_request_is_neither_retried_nor_trimmed_for() {
+        for secs in [2, 90, 120, 300] {
+            for waiting_for in ["a response", "the rest of the stream"] {
+                let message = crate::api::client::stalled_request_message(
+                    std::time::Duration::from_secs(secs),
+                    waiting_for,
+                );
+                assert!(!is_retryable_network_error(&message), "{message}");
+                let lower = message.to_lowercase();
+                for overflow in ["context", "too long", "maximum", "exceed", "413", "400"] {
+                    assert!(!lower.contains(overflow), "{overflow:?} in {message}");
+                }
+            }
+        }
+        // Control: the read error a stall used to surface as is retried, so
+        // this would fail if the message fell back to it.
+        assert!(is_retryable_network_error("Responses API stream read error: operation timed out"));
     }
 
     fn call(id: &str, name: &str) -> ToolCall {

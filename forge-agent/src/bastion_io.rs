@@ -200,9 +200,43 @@ impl reqwest::dns::Resolve for InlineResolver {
     }
 }
 
+/// How long a TCP (and TLS) connect may take before the request fails.
+///
+/// Without one, a connect into a network that drops the SYN waits on the OS,
+/// and the turn waits with it. Fifteen seconds is several round trips to any
+/// real endpoint, and a failed connect is retried by the agent's backoff, so a
+/// slow-but-working link costs a retry rather than a failure. It does not
+/// cover DNS: [`InlineResolver`] resolves synchronously and is not cancellable.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a model request may go without delivering a byte — waiting for
+/// the response head, or between reads of the stream — before it is given up.
+///
+/// Per read, not per request: a stream that keeps delivering is never cut,
+/// however long it runs. The figure has to clear the longest silence a
+/// healthy stream has. The Responses endpoint this build talks to sends
+/// nothing while the model reasons when no reasoning summary is requested, and
+/// none is, so a long think is a silent stream. Codex CLI allows five minutes
+/// for the same silence; two is still well past any normal gap, and short
+/// enough that a dead connection is noticed while the user is still there.
+///
+/// `FORGE_STREAM_IDLE_SECS` overrides it (0 disables). Bastion runs with an
+/// empty environment, so in-OS this constant is what applies; the override is
+/// for host tests, which cannot wait two minutes per case.
+pub const STREAM_IDLE_LIMIT: Duration = Duration::from_secs(120);
+
+pub fn stream_idle_limit() -> Option<Duration> {
+    match std::env::var("FORGE_STREAM_IDLE_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => Some(STREAM_IDLE_LIMIT),
+    }
+}
+
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .dns_resolver(std::sync::Arc::new(InlineResolver))
+        .connect_timeout(CONNECT_TIMEOUT)
         // One TCP connection at a time: the in-OS network backend is
         // single-connection.
         .pool_max_idle_per_host(0)

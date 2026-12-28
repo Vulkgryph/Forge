@@ -563,6 +563,23 @@ fn case(
             );
             expect(&end, if faults_are_errors { "error" } else { "done" })?;
 
+            // An error is not the end of a turn; a client holds the turn open
+            // until a terminator. These cases once passed with none at all: the
+            // turn was never closed, and the recovery turn below was read as
+            // "done" off the back of an agent that had simply carried on. A
+            // turn that produced nothing ends `turn_discarded`; one that had
+            // output or a tool call ends `done`.
+            if faults_are_errors {
+                let closed = agent.until(
+                    &["done", "turn_discarded", "cancelled"],
+                    "the end of the faulted turn",
+                )?;
+                let kind = closed.get("type").and_then(Value::as_str).unwrap_or("?");
+                if !matches!(kind, "done" | "turn_discarded") {
+                    return Err(format!("the faulted turn ended {kind}: {closed}"));
+                }
+            }
+
             if mode == "truncated_tool" && agent.saw(|e| e["type"] == "tool_request") {
                 return Err("a tool call with truncated arguments was dispatched".into());
             }

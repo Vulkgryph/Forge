@@ -105,7 +105,16 @@ impl ChatGptTokens {
     }
 }
 
+/// bastion: the ChatGPT token file's fixed name, relative to the cwd (the
+/// BastionFS root in-OS) — there is no HOME in an empty environment. Staged
+/// with `pushfile chatgpt_auth.json`.
+#[cfg(feature = "bastion")]
+pub const BASTION_CHATGPT_AUTH_FILE: &str = "chatgpt_auth.json";
+
 pub fn chatgpt_auth_path() -> Result<PathBuf> {
+    #[cfg(feature = "bastion")]
+    return Ok(PathBuf::from(BASTION_CHATGPT_AUTH_FILE));
+    #[allow(unreachable_code)]
     let home = dirs::home_dir().context("Could not find home directory")?;
     Ok(home.join(".config").join("forge").join("chatgpt_auth.json"))
 }
@@ -239,7 +248,7 @@ async fn detect_codex_client_version() -> String {
     // We only bother when v matches the hardcoded fallback, since otherwise
     // we already have something fresher.
     if v == "0.140.0" {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = home_dir() {
             let path = home.join(".codex").join("models_cache.json");
             if let Ok(content) = std::fs::read_to_string(path) {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -269,8 +278,19 @@ impl ClientVersionCache {
     }
 }
 
+/// The home directory, for the caches that live under it. None under
+/// `bastion`: there is no HOME in-OS, and musl's fallback would go reading
+/// `etc/passwd` to find one. Everything that calls this already treats None
+/// as "no cache".
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(feature = "bastion")]
+    return None;
+    #[allow(unreachable_code)]
+    dirs::home_dir()
+}
+
 fn client_version_cache_path(filename: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
+    let home = home_dir()?;
     Some(home.join(".config").join("forge").join(filename))
 }
 
@@ -429,7 +449,7 @@ pub(crate) fn credential_shape(token: &str) -> String {
 }
 
 fn fetch_chatgpt_codex_models_from_cache() -> Vec<ChatGptCodexModel> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = home_dir() else {
         return vec![];
     };
     let path = home.join(".codex").join("models_cache.json");

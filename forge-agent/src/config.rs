@@ -557,6 +557,11 @@ fn restrict_to_owner(path: &std::path::Path, mode: u32) {
 #[cfg(not(unix))]
 fn restrict_to_owner(_path: &std::path::Path, _mode: u32) {}
 
+/// bastion: the config's fixed name, relative to the cwd (the BastionFS root
+/// in-OS). See [`AppConfig::config_path`].
+#[cfg(feature = "bastion")]
+pub const BASTION_CONFIG_FILE: &str = "config.toml";
+
 impl AppConfig {
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
@@ -568,6 +573,16 @@ impl AppConfig {
             config.validate_endpoints()?;
             Ok(config)
         } else {
+            // bastion: the default is a loopback endpoint that nothing in-OS
+            // serves, so writing it and carrying on turns a missing file into
+            // a run that fails much later and says less. Say what is missing.
+            #[cfg(feature = "bastion")]
+            anyhow::bail!(
+                "no config at {} (BastionFS root): stage one with `pushfile {}`",
+                config_path.display(),
+                BASTION_CONFIG_FILE
+            );
+            #[allow(unreachable_code)]
             let config = AppConfig::default();
             config.save()?;
             Ok(config)
@@ -623,6 +638,14 @@ impl AppConfig {
         if let Some(path) = std::env::var_os("FORGE_CONFIG_FILE").filter(|p| !p.is_empty()) {
             return Ok(PathBuf::from(path));
         }
+        // bastion: the compat process is exec'd with an empty environment, so
+        // there is no HOME to build `~/.config/forge` from. The config is a
+        // fixed name instead: relative, so it resolves against the cwd, which
+        // in-OS is always "/", the BastionFS root, where `pushfile config.toml`
+        // puts it.
+        #[cfg(feature = "bastion")]
+        return Ok(PathBuf::from(BASTION_CONFIG_FILE));
+        #[allow(unreachable_code)]
         let home = dirs::home_dir().context("Could not find home directory")?;
         Ok(home.join(".config").join("forge").join("config.toml"))
     }

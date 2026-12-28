@@ -11,7 +11,9 @@ use crate::api::Message;
 /// Append-only JSONL conversation log with smart reload from last compaction.
 pub struct ConversationLog {
     path: PathBuf,
-    file: std::fs::File,
+    /// None only for a log that discards (bastion, when the real one could
+    /// not be opened): every write is then a no-op.
+    file: Option<std::fs::File>,
 }
 
 impl ConversationLog {
@@ -45,34 +47,52 @@ impl ConversationLog {
 
         Ok(Self {
             path: path.to_path_buf(),
-            file,
+            file: Some(file),
         })
+    }
+
+    /// bastion: a log that records nothing, for when [`Self::open`] failed.
+    /// A missing session record must not cost the agent its turn in-OS.
+    #[cfg(feature = "bastion")]
+    pub fn discard(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            file: None,
+        }
     }
 
     /// Append a single record to the log.
     pub fn append(&mut self, record: &LogRecord) -> Result<()> {
         let line = serde_json::to_string(record).context("Failed to serialize log record")?;
-        writeln!(self.file, "{}", line).context("Failed to write to conversation log")?;
-        self.file.flush()?;
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        writeln!(file, "{}", line).context("Failed to write to conversation log")?;
+        file.flush()?;
         Ok(())
     }
 
     pub fn current_offset(&self) -> Result<u64> {
-        Ok(self.file.metadata()?.len())
+        match &self.file {
+            Some(file) => Ok(file.metadata()?.len()),
+            None => Ok(0),
+        }
     }
 
     pub fn truncate_at(&mut self, offset: u64) -> Result<()> {
-        self.file.flush()?;
-        self.file
-            .set_len(offset)
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        file.flush()?;
+        file.set_len(offset)
             .context("Failed to truncate conversation log")?;
-        self.file = std::fs::OpenOptions::new()
+        self.file = Some(std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .with_context(|| {
                 format!("Failed to reopen conversation log: {}", self.path.display())
-            })?;
+            })?);
         Ok(())
     }
 

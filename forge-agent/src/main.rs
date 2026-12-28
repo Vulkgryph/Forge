@@ -347,6 +347,42 @@ async fn forge_main() -> Result<(), Box<dyn std::error::Error>> {
         config::EndpointType::Anthropic | config::EndpointType::OpenAi => None,
     };
 
+    // bastion: say which config and credential were found. In-OS there is no
+    // other way to tell "loaded the staged file" from "fell back to something".
+    #[cfg(feature = "bastion")]
+    {
+        bastion_io::mark(&format!(
+            "config {} endpoint {} ({:?}) {} model {}",
+            config::AppConfig::config_path()?.display(),
+            endpoint.name,
+            endpoint.endpoint_type,
+            endpoint.base_url,
+            model_id
+        ));
+        if endpoint.endpoint_type == config::EndpointType::ChatGptCodex {
+            match oauth_token.as_deref() {
+                Some(t) => bastion_io::mark(&format!(
+                    "token {} ({})",
+                    auth::BASTION_CHATGPT_AUTH_FILE,
+                    auth::credential_shape(t)
+                )),
+                // No login flow in-OS, and nothing else to fall back to:
+                // stop here rather than send an empty bearer.
+                None if endpoint.api_key.as_deref().unwrap_or("").is_empty() => {
+                    return Err(format!(
+                        "endpoint '{}' is ChatGPT Codex but no usable {} (BastionFS root): \
+                         stage one with `pushfile {}`",
+                        endpoint.name,
+                        auth::BASTION_CHATGPT_AUTH_FILE,
+                        auth::BASTION_CHATGPT_AUTH_FILE
+                    )
+                    .into());
+                }
+                None => bastion_io::mark("token: endpoint api_key"),
+            }
+        }
+    }
+
     let client = api::ApiClient::from_endpoint(&endpoint, oauth_token.clone());
 
     let mut all_endpoints = app_config.models.endpoints.clone();
@@ -684,6 +720,14 @@ async fn forge_main() -> Result<(), Box<dyn std::error::Error>> {
         (client, model_id, max_context_tokens)
     };
 
+    // bastion: a session log that cannot be opened costs the record, not the
+    // turn. Elsewhere it stays an error.
+    #[cfg(feature = "bastion")]
+    let log = ConversationLog::open(&hl_log_path).unwrap_or_else(|e| {
+        bastion_io::mark(&format!("no session log this run: {e:#}"));
+        ConversationLog::discard(&hl_log_path)
+    });
+    #[cfg(not(feature = "bastion"))]
     let log = ConversationLog::open(&hl_log_path)?;
 
     // Tag the client with the Forge session ID so Oxide can scope its KV

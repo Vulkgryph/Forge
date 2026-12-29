@@ -157,7 +157,13 @@ fn todo_matches(candidate: &str, wanted: &str) -> bool {
 impl ToolExecutor {
     pub fn new(project_root: PathBuf) -> Self {
         Self {
-            custom_tools: load_custom_tools(&project_root),
+            // Local script manifests can claim Read and bypass command approval.
+            // Bastion only exposes the explicit foreground exec interface.
+            custom_tools: if cfg!(feature = "bastion") {
+                Vec::new()
+            } else {
+                load_custom_tools(&project_root)
+            },
             project_root,
             todos: Mutex::new(Vec::new()),
             scratchpad: None,
@@ -838,6 +844,7 @@ impl ToolExecutor {
         })
     }
 
+    #[cfg(not(feature = "bastion"))]
     async fn run_command(&self, args: &serde_json::Value) -> Result<String> {
         use tokio::io::AsyncReadExt;
 
@@ -1814,6 +1821,11 @@ mod tests {
         }
 
         let executor = ToolExecutor::new(dir.path().to_path_buf());
+        if cfg!(feature = "bastion") {
+            assert_eq!(executor.classify_tool_name("echo_custom"), ToolKind::Unknown);
+            assert!(executor.custom_tools.is_empty());
+            return;
+        }
         assert_eq!(executor.classify_tool_name("echo_custom"), ToolKind::Read);
         assert!(executor
             .tool_definitions()
@@ -1831,6 +1843,7 @@ mod tests {
     /// Regression: subagent/direct shell_exec used to block forever on
     /// `.output().await` with no timeout — a hung `sleep`/`rg|head` froze
     /// the parent `delegate_task`. Must return a TIMEOUT result promptly.
+    #[cfg(not(feature = "bastion"))]
     #[tokio::test]
     async fn shell_exec_direct_path_times_out_instead_of_hanging() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1866,6 +1879,7 @@ mod tests {
     /// (`rg | head`, nested sleeps) running. terminate_child must reap the
     /// whole process group — verify no `sleep 300` survivors after timeout.
     #[cfg(unix)]
+    #[cfg(not(feature = "bastion"))]
     #[tokio::test]
     async fn shell_exec_timeout_kills_pipeline_grandchildren() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1916,6 +1930,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "bastion"))]
     #[tokio::test]
     async fn shell_exec_direct_path_still_runs_quick_commands() {
         let dir = tempfile::tempdir().expect("tempdir");

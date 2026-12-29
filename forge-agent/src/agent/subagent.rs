@@ -455,7 +455,9 @@ impl SubagentRunner {
                         // ToolRequest send below so the event can tell a client
                         // whether this call will actually wait — a client guessing
                         // from `kind` alone has no way to see these trust settings.
-                        let needs_approval = if !matches!(
+                        let needs_approval = if super::core::requires_exec_approval(tool_name) {
+                            true
+                        } else if !matches!(
                             kind,
                             ToolKind::Write | ToolKind::Execute | ToolKind::Unknown
                         ) {

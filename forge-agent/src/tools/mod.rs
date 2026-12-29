@@ -2,6 +2,8 @@
 pub mod botauth;
 pub mod custom;
 pub mod documents;
+#[cfg(feature = "bastion")]
+mod bastion_exec;
 mod definitions;
 mod executor;
 pub mod papers;

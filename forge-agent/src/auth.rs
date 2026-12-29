@@ -204,7 +204,7 @@ async fn fetch_chatgpt_codex_models_inner(allow_network: bool) -> (Vec<ChatGptCo
 }
 
 async fn fetch_chatgpt_codex_models_from_cli() -> Option<Vec<ChatGptCodexModel>> {
-    // bastion: there is no codex CLI inside the OS, and no subprocesses yet.
+    // bastion: the codex CLI is not staged. Model discovery must not spawn tools.
     #[cfg(feature = "bastion")]
     return None;
     #[allow(unreachable_code)]

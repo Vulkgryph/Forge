@@ -401,6 +401,27 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 }),
             },
         },
+        #[cfg(feature = "bastion")]
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "shell_exec".to_string(),
+                description: "Run an approved foreground program by absolute path. argv excludes argv[0]. No PATH lookup or implicit shell. For an explicit shell pass the script as one argument. Empty environment by default. Use only non-secret arguments and environment values.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "Absolute executable path"},
+                        "argv": {"type": "array", "items": {"type": "string"}},
+                        "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "working_dir": {"type": "string", "description": "Absolute or relative to project root (default)"},
+                        "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300, "default": 300}
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        #[cfg(not(feature = "bastion"))]
         ToolDefinition {
             tool_type: "function".to_string(),
             function: FunctionDefinition {

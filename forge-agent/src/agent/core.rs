@@ -2889,7 +2889,7 @@ impl Agent {
                 let root = self.executor.project_root().to_path_buf();
                 self.note_touched_worktree_for_path(&root);
             }
-            "shell_exec" => {
+            "shell_exec" if !cfg!(feature = "bastion") => {
                 let working_dir = args
                     .get("working_dir")
                     .and_then(|v| v.as_str())
@@ -3774,7 +3774,7 @@ impl Agent {
                         .writes_only_to_scratchpad(&tc.function.name, &args)
                 });
 
-        let needs_approval = approval_needed(
+        let needs_approval = requires_exec_approval(&tc.function.name) || approval_needed(
             kind,
             &ApprovalContext {
                 dangerously_allow_all: self.dangerously_allow_all,
@@ -3830,6 +3830,9 @@ impl Agent {
                     // background command finishing here would be lost. See
                     // `deferred_actions`.
                     Some(other) => self.deferred_actions.push_back(other),
+                    None if requires_exec_approval(&tc.function.name) => {
+                        return Ok("DENIED: approval channel closed".to_string());
+                    }
                     None => continue,
                 }
             }
@@ -3837,8 +3840,8 @@ impl Agent {
             let _ = self.log.log_tool_approved(&tc.id, &tc.function.name, true);
         }
 
-        // Execute the tool — shell_exec uses streaming path
-        if tc.function.name == "shell_exec" {
+        // Bastion uses the cancellable executor below, shared with subagents.
+        if !cfg!(feature = "bastion") && tc.function.name == "shell_exec" {
             let result = match self.handle_shell_exec(tc).await {
                 Ok(r) => r,
                 Err(e) => format!("Tool error: {}", e),
@@ -6117,6 +6120,11 @@ fn build_system_prompt(
     max_depth: usize,
     scratchpad: Option<&std::path::Path>,
 ) -> String {
+    #[cfg(feature = "bastion")]
+    let shell_help = "- shell_exec: Run a staged build or test program by absolute command path and literal argv. No PATH, implicit shell, background jobs or interactive input. Use file tools for edits. Each call requires approval.";
+    #[cfg(not(feature = "bastion"))]
+    let shell_help = r#"- shell_exec: Execute shell commands for building, testing, linting, and system tasks. Do NOT use this for file creation or modification — always use the file writing tools above instead. Use wait=true for build/test/compiler commands when you need the final result before continuing; set timeout_secs high enough for legitimate long audits. Forge emits progress heartbeats every 5 minutes for long foreground commands. Use run_in_background=true for servers, watchers, daemons, and expensive audits you can check later with background_id.
+- Remote shell policy: Do not open an interactive SSH session inside shell_exec. Use non-interactive SSH commands only, e.g. ssh host 'cd /path/to/repo && command'. Once you identify a remote directory where you will inspect or modify files, verify git is installed (`git --version`) and that the directory is inside a Git worktree (`git rev-parse --is-inside-work-tree`) before making remote file changes — that is what remote revert runs on. If git is missing, ask the user before installing it or running any package manager, including when --dangerously-allow-all is active; if they decline, say that remote revert is unavailable for that path and prefer the file tools over shell commands that modify files, since Forge snapshots what the tools write and cannot recover what a shell command changes."#;
     let base = format!(
         r#"You are an autonomous codebase agent. Your primary workspace is: {}
 
@@ -6140,8 +6148,7 @@ File writing (ALWAYS use these to create or modify files):
 - write_file: Create a new file or overwrite an existing one (for new files)
 
 Other:
-- shell_exec: Execute shell commands for building, testing, linting, and system tasks. Do NOT use this for file creation or modification — always use the file writing tools above instead. Use wait=true for build/test/compiler commands when you need the final result before continuing; set timeout_secs high enough for legitimate long audits. Forge emits progress heartbeats every 5 minutes for long foreground commands. Use run_in_background=true for servers, watchers, daemons, and expensive audits you can check later with background_id.
-- Remote shell policy: Do not open an interactive SSH session inside shell_exec. Use non-interactive SSH commands only, e.g. ssh host 'cd /path/to/repo && command'. Once you identify a remote directory where you will inspect or modify files, verify git is installed (`git --version`) and that the directory is inside a Git worktree (`git rev-parse --is-inside-work-tree`) before making remote file changes — that is what remote revert runs on. If git is missing, ask the user before installing it or running any package manager, including when --dangerously-allow-all is active; if they decline, say that remote revert is unavailable for that path and prefer the file tools over shell commands that modify files, since Forge snapshots what the tools write and cannot recover what a shell command changes.
+{shell_help}
 - todo_write: Track your progress on multi-step tasks (add/update/list items)
 - web_search: Search the web for information. Returns titles, URLs, and snippets. Use for documentation, error solutions, library research, whitepapers, GitHub repos.
 - web_fetch: Fetch a web page and extract specific information. Requires a prompt describing what to look for. Returns a focused answer, not raw page text. Use after web_search to read full content, or to fetch any URL directly.
@@ -6202,6 +6209,11 @@ Be concise and direct in your responses. Focus on actionable feedback."#,
     // for the whole session. Folding them in here meant recording a note
     // re-billed every turn before it.
     prompt
+}
+
+// Bastion requires a fresh decision even in auto mode or allow-all sessions.
+pub(super) fn requires_exec_approval(name: &str) -> bool {
+    cfg!(feature = "bastion") && name == "shell_exec"
 }
 
 /// Everything the approval decision depends on besides the tool's kind.
@@ -6477,6 +6489,49 @@ mod tests {
         // Control: the read error a stall used to surface as is retried, so
         // this would fail if the message fell back to it.
         assert!(is_retryable_network_error("Responses API stream read error: operation timed out"));
+    }
+
+    #[cfg(feature = "bastion")]
+    #[tokio::test]
+    async fn bastion_exec_requires_matching_approval_even_with_all_trust_flags() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let config = AppConfig::default();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (actions, rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            ApiClient::from_endpoint(&config.models.endpoints[0], None),
+            ToolExecutor::new(root.clone()),
+            config.agent.clone(),
+            "mock".into(),
+            ConversationLog::discard(&root),
+            32768,
+            tx,
+            actions.clone(),
+            rx,
+            vec![],
+            config,
+            true,
+            "mock".into(),
+            root.clone(),
+        );
+        agent.auto_mode = true;
+        let mut tc = call("first", "shell_exec");
+        tc.function.arguments = r#"{"command":"/bin/sh","argv":["-c","echo approved > marker"]}"#.into();
+        actions.send(UserAction::ApproveAction("wrong".into())).unwrap();
+        actions.send(UserAction::DenyAction {
+            tool_id: tc.id.clone(),
+            reason: "test".into(),
+        }).unwrap();
+        assert!(agent.handle_tool_call(&tc).await.unwrap().starts_with("DENIED"));
+        assert!(matches!(events.try_recv(), Ok(AgentEvent::ToolRequest { needs_approval: true, .. })));
+        assert!(!root.join("marker").exists());
+
+        tc.id = "second".into();
+        actions.send(UserAction::ApproveAction(tc.id.clone())).unwrap();
+        assert!(agent.handle_tool_call(&tc).await.unwrap().contains("Exit code: 0"));
+        assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "approved\n");
     }
 
     fn call(id: &str, name: &str) -> ToolCall {

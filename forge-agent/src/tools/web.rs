@@ -745,6 +745,13 @@ mod outbound_header_tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt")
+    }
+
     /// Serve one request and hand back the headers it arrived with, lowercased
     /// and sorted.
     fn headers_of(send: impl FnOnce(&str) + Send + 'static) -> Vec<(String, String)> {
@@ -804,7 +811,7 @@ mod outbound_header_tests {
     fn web_fetch_sends_host_accept_and_the_user_agent() {
         let got = headers_of(|url| {
             let url = url.to_string();
-            let rt = tokio::runtime::Runtime::new().expect("rt");
+            let rt = test_runtime();
             rt.block_on(async move {
                 let client = super::build_http_client();
                 let _ = client
@@ -843,7 +850,7 @@ mod outbound_header_tests {
     fn the_crawler_sends_host_a_default_accept_and_the_user_agent() {
         let got = headers_of(|url| {
             let url = url.to_string();
-            let rt = tokio::runtime::Runtime::new().expect("rt");
+            let rt = test_runtime();
             rt.block_on(async move {
                 let client = reqwest::Client::builder()
                     .user_agent(crate::tools::search::USER_AGENT)
@@ -875,14 +882,14 @@ mod outbound_header_tests {
         for got in [
             headers_of(|url| {
                 let url = url.to_string();
-                let rt = tokio::runtime::Runtime::new().expect("rt");
+                let rt = test_runtime();
                 rt.block_on(async move {
                     let _ = super::build_http_client().get(&url).send().await;
                 });
             }),
             headers_of(|url| {
                 let url = url.to_string();
-                let rt = tokio::runtime::Runtime::new().expect("rt");
+                let rt = test_runtime();
                 rt.block_on(async move {
                     let client = reqwest::Client::builder()
                         .user_agent(crate::tools::search::USER_AGENT)

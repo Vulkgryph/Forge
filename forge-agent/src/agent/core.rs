@@ -1641,6 +1641,10 @@ impl Agent {
                     .into_iter()
                     .filter(|t| !disabled.iter().any(|d| d == &t.function.name))
                     .collect();
+                #[cfg(feature = "bastion")]
+                if !disabled.iter().any(|d| d == "shell_exec" || d == "build") {
+                    normal_tools.push(crate::tools::build::definition());
+                }
                 normal_tools.push(enter_plan_mode_definition());
                 normal_tools.push(ask_question_definition());
                 if self.app_config.agent.subagents.enabled
@@ -3747,6 +3751,22 @@ impl Agent {
             }
         }
 
+        #[cfg(feature = "bastion")]
+        if tc.function.name == "build" {
+            return self.handle_build(tc).await;
+        }
+        self.handle_single_tool(
+            tc,
+            #[cfg(feature = "bastion")]
+            None,
+        ).await
+    }
+
+    async fn handle_single_tool(
+        &mut self,
+        tc: &ToolCall,
+        #[cfg(feature = "bastion")] stage: Option<&mut crate::tools::build::Stage>,
+    ) -> Result<String> {
         // delegate_task is handled in process_turn's parallel execution path
         // and should never reach handle_tool_call.
 
@@ -3895,11 +3915,19 @@ impl Agent {
         let mut deferred: Vec<UserAction> = Vec::new();
         let mut interrupted = false;
         let result = {
-            let exec = self.executor.execute(
-                &tc.function.name,
-                &args,
-                summarizer.as_ref().map(|(c, m)| (c, m.as_str())),
-            );
+            let exec = async {
+                #[cfg(feature = "bastion")]
+                if let Some(stage) = stage {
+                    debug_assert_eq!(tc.function.name, "shell_exec");
+                    stage.check_destination()?;
+                    return Ok(stage.finish(self.executor.run_foreground(&args).await?));
+                }
+                self.executor.execute(
+                    &tc.function.name,
+                    &args,
+                    summarizer.as_ref().map(|(c, m)| (c, m.as_str())),
+                ).await
+            };
             tokio::pin!(exec);
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             tick.tick().await; // the first tick fires immediately; skip it
@@ -6121,7 +6149,7 @@ fn build_system_prompt(
     scratchpad: Option<&std::path::Path>,
 ) -> String {
     #[cfg(feature = "bastion")]
-    let shell_help = "- shell_exec: Run a staged build or test program by absolute command path and literal argv. No PATH, implicit shell, background jobs or interactive input. Use file tools for edits. Each call requires approval.";
+    let shell_help = "- shell_exec: Run a staged build or test program by absolute command path and literal argv. No PATH, implicit shell, background jobs or interactive input. Use file tools for edits. Each call requires approval. For .vg programs use build when available after write_file/edit_file. Choose fresh absolute object and image paths. Request run only when intended. Inspect stage diagnostics before retrying.";
     #[cfg(not(feature = "bastion"))]
     let shell_help = r#"- shell_exec: Execute shell commands for building, testing, linting, and system tasks. Do NOT use this for file creation or modification — always use the file writing tools above instead. Use wait=true for build/test/compiler commands when you need the final result before continuing; set timeout_secs high enough for legitimate long audits. Forge emits progress heartbeats every 5 minutes for long foreground commands. Use run_in_background=true for servers, watchers, daemons, and expensive audits you can check later with background_id.
 - Remote shell policy: Do not open an interactive SSH session inside shell_exec. Use non-interactive SSH commands only, e.g. ssh host 'cd /path/to/repo && command'. Once you identify a remote directory where you will inspect or modify files, verify git is installed (`git --version`) and that the directory is inside a Git worktree (`git rev-parse --is-inside-work-tree`) before making remote file changes — that is what remote revert runs on. If git is missing, ask the user before installing it or running any package manager, including when --dangerously-allow-all is active; if they decline, say that remote revert is unavailable for that path and prefer the file tools over shell commands that modify files, since Forge snapshots what the tools write and cannot recover what a shell command changes."#;
@@ -7360,4 +7388,5 @@ mod over_window_tests {
     }
 }
 
-
+#[cfg(feature = "bastion")]
+mod build;

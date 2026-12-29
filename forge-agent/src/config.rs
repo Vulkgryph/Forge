@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[cfg(feature = "bastion")]
+    #[serde(default)]
+    pub toolchain: crate::tools::build::Toolchain,
     pub models: ModelsConfig,
     pub agent: AgentConfig,
 }
@@ -505,6 +508,8 @@ impl Default for AppConfig {
         // practice users never see these values. They're here as a sensible
         // fallback (loopback localhost defaults matching LM Studio's port).
         Self {
+            #[cfg(feature = "bastion")]
+            toolchain: Default::default(),
             models: ModelsConfig {
                 endpoints: vec![ModelEndpoint {
                     name: "local".to_string(),

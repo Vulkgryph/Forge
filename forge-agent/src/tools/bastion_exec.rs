@@ -53,8 +53,18 @@ fn append(result: &mut String, label: &str, bytes: &[u8], limit: usize) {
     }
 }
 
+pub(crate) struct Foreground {
+    pub text: String,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+}
+
 impl ToolExecutor {
     pub(super) async fn run_command(&self, args: &serde_json::Value) -> Result<String> {
+        Ok(self.run_foreground(args).await?.text)
+    }
+
+    pub(crate) async fn run_foreground(&self, args: &serde_json::Value) -> Result<Foreground> {
         const OUT: usize = 4000;
         const ERR: usize = 2000;
         let call = Invocation::deserialize(args)?;
@@ -105,11 +115,12 @@ impl ToolExecutor {
         if !call.argv.is_empty() {
             result.push_str(&format!(" {:?}", call.argv));
         }
-        match done {
-            Ok(status) => result.push_str(&format!(
-                "\nExit code: {}\n",
-                status?.0.code().unwrap_or(-1)
-            )),
+        let code = match done {
+            Ok(status) => {
+                let code = status?.0.code();
+                result.push_str(&format!("\nExit code: {}\n", code.unwrap_or(-1)));
+                code
+            }
             Err(_) => {
                 if child.try_wait()?.is_none() {
                     child
@@ -122,11 +133,13 @@ impl ToolExecutor {
                 result.push_str(&format!(
                     "\nTIMEOUT: Command or output exceeded {secs}s limit.\n"
                 ));
+                None
             }
-        }
+        };
         append(&mut result, "stdout", &out, OUT);
         append(&mut result, "stderr", &err, ERR);
-        Ok(result)
+        out.truncate(OUT);
+        Ok(Foreground { text: result, code, stdout: out })
     }
 }
 

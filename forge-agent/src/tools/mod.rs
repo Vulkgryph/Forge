@@ -4,6 +4,8 @@ pub mod custom;
 pub mod documents;
 #[cfg(feature = "bastion")]
 mod bastion_exec;
+#[cfg(feature = "bastion")]
+pub(crate) mod build;
 mod definitions;
 mod executor;
 pub mod papers;

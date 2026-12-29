@@ -227,6 +227,8 @@ impl ToolExecutor {
             "apply_patch" => ToolKind::Write, // <-- FIX: Added apply_patch
             "write_file" | "edit_file" => ToolKind::Write,
             "web_search" | "web_fetch" | "search_papers" | "search_documents" => ToolKind::Execute,
+            #[cfg(feature = "bastion")]
+            "build" => ToolKind::Execute,
             "shell_exec" | "delegate_task" => ToolKind::Execute,
             _ => ToolKind::Unknown,
         }
@@ -265,6 +267,8 @@ impl ToolExecutor {
             .into_iter()
             .map(str::to_string)
             .collect();
+        #[cfg(feature = "bastion")]
+        names.push("build".to_string());
         names.extend(self.custom_tools.iter().map(|tool| tool.name.clone()));
         names.sort();
         names.dedup();
